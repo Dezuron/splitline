@@ -100,21 +100,6 @@ pub fn set_theme(
 }
 
 #[tauri::command]
-pub fn set_flashscore_bypass(state: State<'_, AppState>, enabled: bool) -> AppResult<()> {
-    ensure_idle(&state)?;
-    {
-        let mut cfg = lock_config(&state);
-        cfg.flashscore_bypass = enabled;
-        config::save_config(&cfg).map_err(|e| e.to_string())?;
-    }
-    // Apply immediately so the toggle takes effect without a manual restart.
-    if current_running(&state) {
-        start_inner(&state, None)?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
 pub fn set_youtube_ws(state: State<'_, AppState>, mode: String) -> AppResult<()> {
     ensure_idle(&state)?;
     let Some(mode) = YoutubeWsMode::parse(&mode) else {
@@ -345,7 +330,6 @@ pub fn settings_commands() -> CommandSet {
         set_check_updates,
         set_runtime_path,
         set_theme,
-        set_flashscore_bypass,
         export_settings,
         inspect_backup,
         import_settings,

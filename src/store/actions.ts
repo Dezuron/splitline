@@ -1037,15 +1037,6 @@ export async function toggleCheckUpdates(enabled: boolean) {
   }
 }
 
-export async function toggleFlashscore(enabled: boolean) {
-  try {
-    await invoke("set_flashscore_bypass", { enabled });
-    await refreshInternal(true);
-  } catch (error) {
-    toast("error", String(error));
-  }
-}
-
 export async function setAutoApply(enabled: boolean) {
   try {
     await invoke("set_bench_auto_apply", { enabled });

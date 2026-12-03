@@ -194,7 +194,6 @@ pub struct ConfigView {
     pub autostart: bool,
     pub check_updates: bool,
     pub check_app_updates: bool,
-    pub flashscore_bypass: bool,
     pub game_filter: String,
     /// YouTube-over-WebSocket mode: `disabled`, `ws-fake`, `ws-disorder` or
     /// `ws-disorder2`.
@@ -322,7 +321,6 @@ pub fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
         autostart: cfg.autostart,
         check_updates: cfg.check_updates,
         check_app_updates: cfg.check_app_updates,
-        flashscore_bypass: cfg.flashscore_bypass,
         game_filter: cfg.game_filter.as_str().to_string(),
         youtube_ws: cfg.youtube_ws_mode().as_str().to_string(),
         youtube_ws_supported: crate::runtime::is_lua_engine(&config::runtime_dir()),

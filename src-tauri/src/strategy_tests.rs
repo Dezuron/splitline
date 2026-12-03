@@ -47,13 +47,6 @@ echo menu
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         fs::create_dir_all(dir.join("lists")).unwrap();
-        // The runtime ships the fake/overlap ClientHello used by the Flashscore
-        // fake-split profile.
-        fs::write(
-            dir.join("bin").join("tls_clienthello_max_ru.bin"),
-            b"fake-clienthello",
-        )
-        .unwrap();
         fs::write(dir.join("general.bat"), GENERAL_BAT).unwrap();
         fs::write(dir.join("service.bat"), SERVICE_BAT).unwrap();
         dir
@@ -108,144 +101,6 @@ echo menu
         let _ = fs::remove_dir_all(&runtime);
     }
 
-    #[test]
-    fn flashscore_section_is_inserted_before_first_filter() {
-        let runtime = fixture_runtime();
-        let args = strategy::parse_strategy_args(
-            &runtime.join("general.bat"),
-            &runtime,
-            GameFilter::Disabled,
-            YoutubeWsMode::Disabled,
-        )
-        .expect("parse");
-        let with = strategy::with_flashscore_section(&args, &runtime);
-
-        // Global winws options stay in front of the injected profile.
-        assert_eq!(with[0], args[0]);
-        assert_eq!(with[1], args[1]);
-
-        // The flashscore profiles become the first two filter profiles.
-        assert_eq!(with[2], "--filter-tcp=80,443");
-        assert_eq!(
-            with[3],
-            "--hostlist-domains=flashscorekz.com,flashscore.com.ua,flashscore.ninja"
-        );
-        assert!(with.contains(&"--dpi-desync=multidisorder".to_string()));
-        assert!(with.contains(&"--dpi-desync-split-pos=1,midsld".to_string()));
-        assert!(with.contains(&"--dpi-desync-fooling=ts".to_string()));
-        assert!(with.contains(&"--dpi-desync-repeats=4".to_string()));
-        assert!(
-            !with.iter().any(|a| a.contains("hostfakesplit")),
-            "hostfakesplit is RST-ed by the current DPI"
-        );
-
-        // Second profile: the Cloudflare/Google hosts (logos, flags, icons).
-        assert!(with.contains(&"--hostlist-domains=flashscore.com".to_string()));
-        assert!(with.contains(&"--dpi-desync=fake,multisplit".to_string()));
-        assert!(with.contains(&"--dpi-desync-split-seqovl=664".to_string()));
-        assert!(with.contains(&"--dpi-desync-repeats=8".to_string()));
-        let pattern = with
-            .iter()
-            .find(|a| a.starts_with("--dpi-desync-split-seqovl-pattern="))
-            .expect("seqovl pattern");
-        assert!(
-            pattern.contains("tls_clienthello_max_ru.bin"),
-            "got {pattern}"
-        );
-        assert!(
-            pattern.contains(&runtime.to_string_lossy().to_string()),
-            "pattern path must point into runtime: {pattern}"
-        );
-        let fake = with
-            .iter()
-            .find(|a| a.starts_with("--dpi-desync-fake-tls="))
-            .expect("fake tls");
-        assert!(fake.contains("tls_clienthello_max_ru.bin"), "got {fake}");
-
-        let excludes: Vec<&String> = with
-            .iter()
-            .filter(|a| a.starts_with("--hostlist-exclude="))
-            .collect();
-        assert_eq!(excludes.len(), 4, "two exclude lists per profile expected");
-        for e in excludes {
-            assert!(
-                e.contains(&runtime.to_string_lossy().to_string()),
-                "exclude path must point into runtime: {e}"
-            );
-        }
-
-        // The injected profile ends with --new, and the original filter chain survives.
-        let orig_filter = args
-            .iter()
-            .position(|a| a.starts_with("--filter-"))
-            .expect("original filter");
-        let tail_start = with
-            .iter()
-            .skip(2)
-            .position(|a| a.starts_with("--filter-") && a != "--filter-tcp=80,443")
-            .map(|i| i + 2)
-            .expect("original filter after injection");
-        assert_eq!(with[tail_start - 1], "--new");
-        assert_eq!(&with[tail_start..], &args[orig_filter..]);
-
-        for a in &with {
-            assert!(!a.contains('"'), "quote left in arg: {a}");
-        }
-        let _ = fs::remove_dir_all(&runtime);
-    }
-
-    #[test]
-    fn flashscore_section_appended_when_no_filter_exists() {
-        let runtime = fixture_runtime();
-        let args = vec!["--wf-tcp=80,443".to_string()];
-        let with = strategy::with_flashscore_section(&args, &runtime);
-
-        assert_eq!(with[0], "--wf-tcp=80,443");
-        assert_eq!(with[1], "--new");
-        assert_eq!(with[2], "--filter-tcp=80,443");
-        assert_eq!(
-            with[3],
-            "--hostlist-domains=flashscorekz.com,flashscore.com.ua,flashscore.ninja"
-        );
-        // Both profiles are injected and the section ends with the fake TLS record.
-        let second = with
-            .iter()
-            .position(|a| a == "--hostlist-domains=flashscore.com")
-            .expect("second (fake-split) profile");
-        assert_eq!(with[second - 1], "--filter-tcp=80,443");
-        assert!(
-            with.last()
-                .map(|a| a.starts_with("--dpi-desync-fake-tls="))
-                .unwrap_or(false),
-            "section must end with the fake TLS record"
-        );
-        let _ = fs::remove_dir_all(&runtime);
-    }
-
-    #[test]
-    fn flashscore_falls_back_to_reorder_without_pattern_file() {
-        let runtime = fixture_runtime();
-        fs::remove_file(runtime.join("bin").join("tls_clienthello_max_ru.bin")).unwrap();
-        let args = vec!["--wf-tcp=80,443".to_string()];
-        let with = strategy::with_flashscore_section(&args, &runtime);
-
-        // The com hosts are still covered, but without referencing the missing file:
-        // winws refuses to start on a missing desync file.
-        assert!(with.contains(&"--hostlist-domains=flashscore.com".to_string()));
-        assert!(!with
-            .iter()
-            .any(|a| a.contains("tls_clienthello_max_ru.bin")));
-        assert!(!with.iter().any(|a| a.starts_with("--dpi-desync-fake-tls=")));
-        assert_eq!(
-            with.iter()
-                .filter(|a| a.as_str() == "--dpi-desync=multidisorder")
-                .count(),
-            2,
-            "both profiles should fall back to the reorder desync"
-        );
-        let _ = fs::remove_dir_all(&runtime);
-    }
-
     fn fixture_runtime_v2() -> std::path::PathBuf {
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -257,11 +112,6 @@ echo menu
         fs::create_dir_all(dir.join("lists")).unwrap();
         fs::create_dir_all(dir.join("lua")).unwrap();
         fs::write(dir.join("bin").join("winws2.exe"), b"exe").unwrap();
-        fs::write(
-            dir.join("bin").join("tls_clienthello_max_ru.bin"),
-            b"fake-clienthello",
-        )
-        .unwrap();
         fs::write(dir.join("lua").join("blobs.lua"), b"local blobs = {}\n").unwrap();
         fs::write(dir.join("general.bat"), ZAPRET_2_BAT).unwrap();
         fs::write(dir.join("service.bat"), SERVICE_BAT).unwrap();
@@ -324,47 +174,8 @@ echo menu
         let _ = fs::remove_dir_all(&runtime);
     }
 
-    #[test]
-    fn flashscore_section_uses_lua_desync_for_the_new_engine() {
-        let runtime = fixture_runtime_v2();
-        let args = strategy::parse_strategy_args(
-            &runtime.join("general.bat"),
-            &runtime,
-            GameFilter::Disabled,
-            YoutubeWsMode::Disorder,
-        )
-        .expect("parse");
-        let with = strategy::with_flashscore_section(&args, &runtime);
-
-        assert!(
-            !with.iter().any(|a| a.starts_with("--dpi-desync")),
-            "2.0.0 rejects the legacy options: {with:?}"
-        );
-        assert!(with.contains(&"--lua-desync=multidisorder:pos=1,midsld:repeats=4".to_string()));
-        assert!(
-            with.contains(&"--lua-desync=fake:blob=tls_onetrust:optional:repeats=8".to_string())
-        );
-        assert!(with.contains(
-            &"--lua-desync=multisplit:pos=1:seqovl=664:seqovl_pattern=tls_onetrust".to_string()
-        ));
-
-        // Injected right after the first `--new`, so the named official profiles
-        // that follow keep their own `--name` and filters.
-        let first_new = args.iter().position(|a| a == "--new").expect("--new");
-        assert_eq!(&with[..first_new + 1], &args[..first_new + 1]);
-        assert_eq!(with[first_new + 1], "--filter-tcp=80,443");
-        assert_eq!(
-            with.iter()
-                .filter(|a| a.as_str() == "--name=GooglevideoWS")
-                .count(),
-            1,
-            "the YouTube WS profile must survive injection"
-        );
-        let _ = fs::remove_dir_all(&runtime);
-    }
-
-    /// End-to-end check against a real 2.0.0 runtime: parses every `.bat`, applies
-    /// the Flashscore section and asks the engine to verify the arguments.
+    /// End-to-end check against a real 2.0.0 runtime: parses every `.bat` and asks
+    /// the engine to verify the arguments.
     /// Manual run (needs the unpacked release):
     /// `$env:ZAPRET_RUNTIME_2="...\zapret-discord-youtube-2.0.0"; cargo test real_2_0 -- --ignored`
     #[test]
@@ -394,13 +205,13 @@ echo menu
         assert!(strategies.len() >= 10, "expected a full strategy list");
 
         for found in &strategies {
-            let args = strategy::with_flashscore_section(&found.args, &runtime);
+            let args = &found.args;
             assert!(
                 !args.iter().any(|a| a.starts_with("--dpi-desync")),
                 "{}: legacy option leaked",
                 found.name
             );
-            crate::engine::Engine::verify_args(&engine.to_string_lossy(), &args)
+            crate::engine::Engine::verify_args(&engine.to_string_lossy(), args)
                 .unwrap_or_else(|err| panic!("{}: {err}\n{args:?}", found.name));
         }
     }

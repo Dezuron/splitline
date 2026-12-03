@@ -290,7 +290,6 @@ pub struct AppConfig {
     /// False until the session flags were seeded from the old autostart settings.
     pub session_initialized: bool,
     pub check_updates: bool,
-    pub flashscore_bypass: bool,
     pub game_filter: GameFilter,
     /// YouTube-over-WebSocket mode. `None` means "not chosen in the app yet": the
     /// value saved by the runtime's own menu (`utils\youtube_ws.enabled`) is
@@ -323,7 +322,6 @@ impl Default for AppConfig {
             session_zapret: false,
             session_initialized: false,
             check_updates: true,
-            flashscore_bypass: true,
             game_filter: GameFilter::Disabled,
             youtube_ws: None,
             runtime_version: String::new(),

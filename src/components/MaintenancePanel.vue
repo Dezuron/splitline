@@ -46,7 +46,6 @@ import {
   tgwsUpdate,
   toggleAutostart,
   toggleCheckUpdates,
-  toggleFlashscore,
   updateInfo,
   updateProgress,
 } from "../store";
@@ -256,13 +255,6 @@ onMounted(() => {
         hint="Проверка релизов Flowseal/zapret-discord-youtube при запуске"
         :checked="config?.check_updates"
         @change="toggleCheckUpdates"
-      />
-      <Toggle
-        label="Обход Flashscore"
-        hint="Домены Flashscore вместе с выбранной стратегией"
-        :checked="config?.flashscore_bypass"
-        :disabled="busy"
-        @change="toggleFlashscore"
       />
       <Toggle
         label="Применять лучшую после проверки"

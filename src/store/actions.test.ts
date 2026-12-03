@@ -39,7 +39,6 @@ const configFixture: ConfigView = {
   autostart: true,
   check_updates: true,
   check_app_updates: true,
-  flashscore_bypass: true,
   game_filter: "disabled",
   youtube_ws: "ws-disorder",
   youtube_ws_supported: true,

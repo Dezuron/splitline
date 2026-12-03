@@ -26,7 +26,6 @@ mod tests {
         previous: String,
         game_filter: GameFilter,
         youtube_ws: crate::config::YoutubeWsMode,
-        flashscore: bool,
     }
 
     impl Drop for ServiceRestore {
@@ -41,11 +40,7 @@ mod tests {
                 eprintln!("restore: стратегия «{}» не найдена", self.previous);
                 return;
             };
-            let args = if self.flashscore {
-                strategy::with_flashscore_section(&found.args, &self.dir)
-            } else {
-                found.args
-            };
+            let args = found.args;
             let Some(engine) = crate::runtime::engine_binary(&self.dir) else {
                 eprintln!("restore: движок обхода не найден");
                 return;
@@ -101,7 +96,6 @@ mod tests {
             previous: cfg.last_strategy.clone(),
             game_filter: cfg.game_filter,
             youtube_ws: cfg.youtube_ws_mode(),
-            flashscore: cfg.flashscore_bypass,
         };
 
         let _ = engine::Engine::remove();

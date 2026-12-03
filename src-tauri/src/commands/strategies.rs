@@ -57,30 +57,6 @@ fn resolve_strategy(
     ))
 }
 
-/// Final arguments for the service. The Lua engine only validates its command
-/// line at startup, so the exact list is dry-run first; when only the injected
-/// Flashscore profiles are rejected, the parsed strategy is used instead of
-/// leaving the user without a bypass.
-fn checked_args(
-    injected: &[String],
-    base: &[String],
-    injected_active: bool,
-    name: &str,
-    mut verify: impl FnMut(&[String]) -> Result<(), String>,
-) -> Result<Vec<String>, String> {
-    match verify(injected) {
-        Ok(()) => Ok(injected.to_vec()),
-        Err(err) if injected_active => {
-            eprintln!("flashscore: движок отклонил профили ({err}), остаётся базовая стратегия");
-            verify(base).map_err(|base_err| {
-                format!("Движок обхода отклонил стратегию «{name}»: {base_err}")
-            })?;
-            Ok(base.to_vec())
-        }
-        Err(err) => Err(format!("Движок обхода отклонил стратегию «{name}»: {err}")),
-    }
-}
-
 pub(crate) fn start_inner(state: &AppState, name: Option<&str>) -> Result<(), String> {
     let cfg = lock_config(state);
     let strategy_name = name
@@ -88,7 +64,6 @@ pub(crate) fn start_inner(state: &AppState, name: Option<&str>) -> Result<(), St
         .unwrap_or_else(|| cfg.last_strategy.clone());
     let game_filter = game_filter_of(&cfg);
     let youtube_ws = cfg.youtube_ws_mode();
-    let flashscore_bypass = cfg.flashscore_bypass;
     drop(cfg);
 
     let dir = config::runtime_dir();
@@ -122,27 +97,15 @@ pub(crate) fn start_inner(state: &AppState, name: Option<&str>) -> Result<(), St
         })?;
     }
 
-    let args = if flashscore_bypass {
-        strategy::with_flashscore_section(&strategy_args, &dir)
-    } else {
-        strategy_args.clone()
-    };
+    let args = strategy_args;
 
     // The Lua engine only reports bad arguments at startup, and a rejected
     // profile means a service that dies immediately. `--dry-run` catches that
-    // before the service exists; a rejected Flashscore injection must not take
-    // the whole bypass down, so the parsed strategy is the fallback.
-    let args = if runtime::is_lua_engine(&dir) {
-        checked_args(
-            &args,
-            &strategy_args,
-            flashscore_bypass,
-            &resolved_name,
-            |candidate| engine::Engine::verify_args(&engine_exe, candidate),
-        )?
-    } else {
-        args
-    };
+    // before the service exists and keeps the error readable.
+    if runtime::is_lua_engine(&dir) {
+        engine::Engine::verify_args(&engine_exe, &args)
+            .map_err(|err| format!("Движок обхода отклонил стратегию «{resolved_name}»: {err}"))?;
+    }
 
     // Install and start the engine as the "zapret" Windows service (like service.bat).
     engine::Engine::install(&engine_exe, &args, &resolved_name)?;
@@ -178,44 +141,4 @@ pub fn stop(state: State<'_, AppState>) -> AppResult<()> {
 /// Choosing and starting the bypass strategy.
 pub fn strategies_commands() -> CommandSet {
     command_set![set_strategy, start, stop]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::checked_args;
-
-    #[test]
-    fn rejected_flashscore_falls_back_to_the_parsed_strategy() {
-        let injected = vec!["--filter-tcp=80,443".to_string(), "--bad".to_string()];
-        let base = vec!["--filter-tcp=80,443".to_string()];
-        let args = checked_args(&injected, &base, true, "general", |candidate| {
-            if candidate == base.as_slice() {
-                Ok(())
-            } else {
-                Err("unknown option --bad".into())
-            }
-        })
-        .unwrap();
-        assert_eq!(args, base);
-    }
-
-    #[test]
-    fn a_rejected_strategy_is_reported_with_its_name() {
-        let base = vec!["--bad".to_string()];
-        let err = checked_args(&base, &base, false, "general", |_| {
-            Err("unknown option --bad".into())
-        })
-        .unwrap_err();
-        assert!(err.contains("general"), "{err}");
-        assert!(err.contains("unknown option --bad"), "{err}");
-    }
-
-    #[test]
-    fn valid_arguments_are_installed_unchanged() {
-        let args = vec!["--filter-tcp=443".to_string()];
-        assert_eq!(
-            checked_args(&args, &args, true, "general", |_| Ok(())).unwrap(),
-            args
-        );
-    }
 }

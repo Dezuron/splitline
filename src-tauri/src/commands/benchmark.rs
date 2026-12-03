@@ -1,9 +1,7 @@
 use super::*;
 
-/// Bench candidates are built from the raw strategy arguments. The Flashscore
-/// profiles the app injects at start-up are hostlist-scoped and cannot affect
-/// Discord/YouTube, so leaving them out keeps the measured args identical to the
-/// parsed `.bat` and avoids injecting them twice into generated candidates.
+/// Bench candidates are built from the raw strategy arguments, exactly as the
+/// `.bat` files produce them.
 fn official_candidates(state: &AppState) -> Vec<Candidate> {
     let cfg = lock_config(state);
     let game_filter = cfg.game_filter;

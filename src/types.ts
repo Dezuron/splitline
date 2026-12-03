@@ -27,7 +27,6 @@ export interface ConfigView {
   autostart: boolean;
   check_updates: boolean;
   check_app_updates: boolean;
-  flashscore_bypass: boolean;
   game_filter: string;
   /** `disabled`, `ws-fake`, `ws-disorder` or `ws-disorder2`. */
   youtube_ws: string;
