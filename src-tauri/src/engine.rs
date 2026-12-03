@@ -167,6 +167,71 @@ pub(crate) fn image_running(image: &str) -> bool {
     }
 }
 
+/// Result of one `--dry-run` attempt.
+enum Check {
+    /// The engine rejected the command line and said why.
+    Rejected(String),
+    /// The process ended without printing a verdict (loader/antivirus glitch).
+    NoVerdict(String),
+}
+
+/// One `winws2 --dry-run` attempt: the engine exits in milliseconds, so a hang is
+/// capped instead of blocking the synchronous command that started it.
+fn verify_once(exe: &str, args: &[String]) -> Result<(), Check> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--dry-run")
+        .arg("--debug=0")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    sys::hidden(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Check::Rejected(format!("Не удалось проверить аргументы движка: {e}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Check::Rejected(
+                    "Движок обхода не ответил за 10 секунд — проверка аргументов прервана."
+                        .to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(Check::Rejected(format!(
+                    "Не удалось проверить аргументы движка: {e}"
+                )))
+            }
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| Check::NoVerdict(format!("не удалось прочитать ответ: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    match text.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        Some(detail) => Err(Check::Rejected(detail.to_string())),
+        None => Err(Check::NoVerdict(format!("код выхода {}", output.status))),
+    }
+}
+
 /// Manages the DPI bypass as the Windows service `zapret` — the same principle as
 /// service.bat "Install Service" / "Remove Services".
 pub struct Engine;
@@ -337,59 +402,28 @@ impl Engine {
     /// `--dry-run`; it verifies options, profiles and Lua initialisation without
     /// touching WinDivert, so a rejected profile is caught before a service is
     /// created (a service that dies on start looks like a broken bypass).
+    ///
+    /// A rejected command line always comes with a message from the engine. When
+    /// the process dies without printing anything (the Cygwin loader occasionally
+    /// fails with `0xC0000142` under load), that is not a verdict on the arguments:
+    /// the check is retried and then given up, letting the service report its own
+    /// failure instead of refusing a strategy that may be fine.
     pub fn verify_args(exe: &str, args: &[String]) -> Result<(), String> {
-        let mut cmd = Command::new(exe);
-        cmd.arg("--dry-run")
-            .arg("--debug=0")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        sys::hidden(&mut cmd);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось проверить аргументы движка: {e}"))?;
-        // The dry run exits in milliseconds; a hang means a broken Lua init, and the
-        // command is synchronous, so it must not block the UI forever.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
+        let mut last = String::new();
+        for attempt in 0..3 {
+            match verify_once(exe, args) {
+                Ok(()) => return Ok(()),
+                Err(Check::Rejected(message)) => return Err(message),
+                Err(Check::NoVerdict(message)) => {
+                    last = message;
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
                 }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(
-                        "Движок обхода не ответил за 10 секунд — проверка аргументов прервана."
-                            .into(),
-                    );
-                }
-                Err(e) => return Err(format!("Не удалось проверить аргументы движка: {e}")),
             }
         }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Не удалось прочитать ответ движка: {e}"))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let text = if stderr.trim().is_empty() {
-            stdout
-        } else {
-            stderr
-        };
-        let detail = text
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or("движок завершился с ошибкой");
-        Err(detail.to_string())
+        eprintln!("dry-run: движок не сообщил результат ({last}), аргументы не проверены");
+        Ok(())
     }
 
     /// Start the engine as an invisible child process with the given arguments.
