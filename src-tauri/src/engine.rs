@@ -179,8 +179,13 @@ enum Check {
 /// capped instead of blocking the synchronous command that started it.
 fn verify_once(exe: &str, args: &[String]) -> Result<(), Check> {
     let mut cmd = Command::new(exe);
+    // `--wf-dup-check=0`: the engine refuses to start when another instance uses the
+    // same WinDivert filter. That is exactly the case when the app verifies the next
+    // strategy while the current one is still running, so the check is meaningless
+    // for a dry run — every official strategy shares the same filter.
     cmd.arg("--dry-run")
         .arg("--debug=0")
+        .arg("--wf-dup-check=0")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
