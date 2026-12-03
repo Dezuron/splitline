@@ -114,6 +114,35 @@ pub fn set_flashscore_bypass(state: State<'_, AppState>, enabled: bool) -> AppRe
     Ok(())
 }
 
+#[tauri::command]
+pub fn set_youtube_ws(state: State<'_, AppState>, mode: String) -> AppResult<()> {
+    ensure_idle(&state)?;
+    let Some(mode) = YoutubeWsMode::parse(&mode) else {
+        return Err("Неизвестный режим YouTube WS.".into());
+    };
+    let dir = config::runtime_dir();
+    if !crate::runtime::is_lua_engine(&dir) {
+        return Err(
+            "YouTube WS появился в flowseal-zapret 2.0.0 — сначала обновите runtime.".into(),
+        );
+    }
+    {
+        let mut cfg = lock_config(&state);
+        cfg.youtube_ws = Some(mode);
+        config::save_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    // The file drives the runtime's own menu. A failure there must not block the
+    // setting: the app builds strategies from its config, not from this file.
+    if let Err(err) = crate::youtube_ws::write_mode(&dir, mode) {
+        eprintln!("youtube-ws: {err}");
+    }
+    // Apply immediately so the mode takes effect without a manual restart.
+    if current_running(&state) {
+        start_inner(&state, None)?;
+    }
+    Ok(())
+}
+
 // ---------- backup: export and import of settings ----------
 
 /// The save dialog returns whatever the user typed; the archive is always a zip.
@@ -311,6 +340,7 @@ async fn restart_services(
 pub fn settings_commands() -> CommandSet {
     command_set![
         set_game_filter,
+        set_youtube_ws,
         set_autostart,
         set_check_updates,
         set_runtime_path,

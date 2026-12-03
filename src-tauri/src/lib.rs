@@ -22,6 +22,7 @@ mod tray;
 mod updater;
 mod whats_new;
 mod xray;
+mod youtube_ws;
 
 #[cfg(test)]
 mod bench_live_tests;

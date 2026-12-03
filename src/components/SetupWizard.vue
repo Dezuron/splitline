@@ -54,9 +54,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
       <div v-show="step === 2">
         <h2>Где хранить flowseal-zapret?</h2>
         <p class="setup-text">
-          В выбранной папке будут стратегии <code>.bat</code>, списки и <code>bin/winws.exe</code>.
-          Можно оставить путь по умолчанию или выбрать другую папку — например, рядом с портативным
-          exe.
+          В выбранной папке будут стратегии <code>.bat</code>, списки и движок обхода
+          <code>bin/winws2.exe</code>. Можно оставить путь по умолчанию или выбрать другую папку —
+          например, рядом с портативным exe.
         </p>
 
         <div class="setup-path" :title="runtimePath">{{ runtimePath || "Путь по умолчанию" }}</div>

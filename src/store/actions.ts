@@ -904,10 +904,13 @@ export async function applyUpdate() {
 
   busy.value = true;
   try {
-    await invoke("apply_update");
+    const notice = await invoke<string | null>("apply_update");
     updateInfo.value = null;
     await refreshInternal(true);
     toast("success", "flowseal-zapret обновлён.");
+    // The new release may not have the saved strategy; the backend switched to
+    // the default and explains it here.
+    if (notice) toast("warning", notice);
   } catch (error) {
     toast("error", String(error));
   } finally {
@@ -926,9 +929,10 @@ export async function installRuntime() {
       toast("warning", "Не удалось найти обновление flowseal-zapret.");
       return;
     }
-    await invoke("apply_update");
+    const notice = await invoke<string | null>("apply_update");
     await refreshInternal(true);
     toast("success", "flowseal-zapret установлен.");
+    if (notice) toast("warning", notice);
   } catch (error) {
     toast("error", String(error));
   } finally {
@@ -1054,6 +1058,16 @@ export async function setAutoApply(enabled: boolean) {
 export async function setGameFilter(mode: string) {
   try {
     await invoke("set_game_filter", { mode });
+    await refreshInternal(true);
+  } catch (error) {
+    toast("error", String(error));
+  }
+}
+
+/** `disabled`, `ws-fake`, `ws-disorder` or `ws-disorder2` (flowseal-zapret 2.0.0). */
+export async function setYoutubeWs(mode: string) {
+  try {
+    await invoke("set_youtube_ws", { mode });
     await refreshInternal(true);
   } catch (error) {
     toast("error", String(error));

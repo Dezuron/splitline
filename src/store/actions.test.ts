@@ -41,6 +41,8 @@ const configFixture: ConfigView = {
   check_app_updates: true,
   flashscore_bypass: true,
   game_filter: "disabled",
+  youtube_ws: "ws-disorder",
+  youtube_ws_supported: true,
   runtime_version: "1.10.4",
   runtime_path: "C:\\old\\path",
   theme: "dark",

@@ -1,6 +1,10 @@
 use super::*;
 use crate::AppResult;
 
+/// Shipped with every release since 1.x; used to restore the bypass when the
+/// strategy saved before the update disappeared from the new runtime.
+const DEFAULT_STRATEGY: &str = "general";
+
 #[tauri::command]
 pub fn set_check_app_updates(state: State<'_, AppState>, enabled: bool) -> AppResult<()> {
     let mut cfg = lock_config(&state);
@@ -67,7 +71,10 @@ pub async fn check_update() -> AppResult<UpdateInfo> {
 }
 
 #[tauri::command]
-pub async fn apply_update(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn apply_update(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<Option<String>> {
     ensure_idle(&state)?;
     let flag = state.update_running.clone();
     if flag.swap(true, Ordering::SeqCst) {
@@ -89,12 +96,12 @@ pub async fn apply_update(state: State<'_, AppState>, app: tauri::AppHandle) -> 
     .map_err(|e| e.to_string())?;
 
     match joined {
-        Ok(restarted) => {
+        Ok(outcome) => {
             // If it was running and not restarted inside, restart it now.
-            if was_running && !restarted && !old_strategy.is_empty() {
+            if was_running && !outcome.restarted && !old_strategy.is_empty() {
                 start_inner(&state, Some(&old_strategy))?;
             }
-            Ok(())
+            Ok(outcome.notice)
         }
         Err(err) => {
             // The update stops the bypass before swapping files. Restore it only
@@ -109,12 +116,50 @@ pub async fn apply_update(state: State<'_, AppState>, app: tauri::AppHandle) -> 
     }
 }
 
-/// Returns true if the strategy was restarted inside the blocking call.
+/// What the blocking part of an update did, so the UI can tell the user when the
+/// saved strategy had to be replaced.
+struct UpdateOutcome {
+    /// The bypass was already restarted inside the blocking call.
+    restarted: bool,
+    /// User-facing note about a strategy that the new release no longer has.
+    notice: Option<String>,
+}
+
+/// Restarts the bypass after an update. A release can rename or drop strategy
+/// files; leaving the machine without a bypass is worse than switching to the
+/// default one — but the user has to be told, otherwise the choice would look
+/// ignored.
+fn restart_after_update(
+    previous: &str,
+    mut start: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(bool, Option<String>), String> {
+    match start(previous) {
+        Ok(()) => Ok((true, None)),
+        Err(err) => {
+            if previous == DEFAULT_STRATEGY {
+                return Err(err);
+            }
+            match start(DEFAULT_STRATEGY) {
+                Ok(()) => Ok((
+                    true,
+                    Some(format!(
+                        "Стратегии «{previous}» больше нет в новой версии — включена \
+                         «{DEFAULT_STRATEGY}»."
+                    )),
+                )),
+                Err(fallback) => Err(format!(
+                    "{err} (не удалось включить «{DEFAULT_STRATEGY}»: {fallback})"
+                )),
+            }
+        }
+    }
+}
+
 fn apply_update_blocking(
     app: &tauri::AppHandle,
     was_running: bool,
     old_strategy: &str,
-) -> Result<bool, String> {
+) -> Result<UpdateOutcome, String> {
     let release = runtime::fetch_latest_release()?;
     let Some(asset) = runtime::find_zip_asset(&release) else {
         return Err("В последнем релизе нет zip-архива с runtime.".into());
@@ -193,6 +238,14 @@ fn apply_update_blocking(
     }
     config::save_config(&cfg).map_err(|e| e.to_string())?;
 
+    // Mirror the app's YouTube WS choice into the new runtime, whose own menu
+    // reads `utils\youtube_ws.enabled` (the fresh archive has no such file).
+    if runtime::is_lua_engine(&runtime_dir) {
+        if let Err(err) = crate::youtube_ws::write_mode(&runtime_dir, cfg.youtube_ws_mode()) {
+            eprintln!("youtube-ws: {err}");
+        }
+    }
+
     // Sync in-memory state with the new config
     {
         let state = app.state::<AppState>();
@@ -205,10 +258,14 @@ fn apply_update_blocking(
     // Restart strategy if it was running
     if was_running && !old_strategy.is_empty() {
         let state = app.state::<AppState>();
-        start_inner(&state, Some(old_strategy))?;
-        return Ok(true);
+        let (restarted, notice) =
+            restart_after_update(old_strategy, |name| start_inner(&state, Some(name)))?;
+        return Ok(UpdateOutcome { restarted, notice });
     }
-    Ok(false)
+    Ok(UpdateOutcome {
+        restarted: false,
+        notice: None,
+    })
 }
 
 #[tauri::command]
@@ -232,3 +289,48 @@ pub fn updates_commands() -> CommandSet {
 }
 
 // ---------- strategy checks ----------
+
+#[cfg(test)]
+mod tests {
+    use super::{restart_after_update, DEFAULT_STRATEGY};
+
+    #[test]
+    fn a_working_strategy_is_restarted_silently() {
+        let (restarted, notice) = restart_after_update("general (ALT2)", |_| Ok(())).unwrap();
+        assert!(restarted);
+        assert!(notice.is_none(), "nothing to tell the user");
+    }
+
+    #[test]
+    fn a_missing_strategy_falls_back_to_general_with_a_notice() {
+        let mut tried = Vec::new();
+        let (restarted, notice) = restart_after_update("general (ALT1)", |name| {
+            tried.push(name.to_string());
+            if name == DEFAULT_STRATEGY {
+                Ok(())
+            } else {
+                Err("стратегия не найдена".into())
+            }
+        })
+        .unwrap();
+
+        assert!(restarted);
+        assert_eq!(
+            tried,
+            vec!["general (ALT1)".to_string(), DEFAULT_STRATEGY.to_string()]
+        );
+        let notice = notice.expect("the user must be told about the switch");
+        assert!(notice.contains("general (ALT1)"), "{notice}");
+        assert!(notice.contains(DEFAULT_STRATEGY), "{notice}");
+    }
+
+    #[test]
+    fn a_missing_default_strategy_is_an_error() {
+        let err = restart_after_update(DEFAULT_STRATEGY, |_| Err("нет такой".into())).unwrap_err();
+        assert!(err.contains("нет такой"), "{err}");
+
+        let err = restart_after_update("custom", |_| Err("нет такой".into())).unwrap_err();
+        assert!(err.contains("нет такой"), "{err}");
+        assert!(err.contains(DEFAULT_STRATEGY), "{err}");
+    }
+}

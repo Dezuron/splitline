@@ -25,6 +25,7 @@ mod tests {
         dir: PathBuf,
         previous: String,
         game_filter: GameFilter,
+        youtube_ws: crate::config::YoutubeWsMode,
         flashscore: bool,
     }
 
@@ -32,9 +33,10 @@ mod tests {
         fn drop(&mut self) {
             engine::Engine::kill_by_image();
             std::thread::sleep(Duration::from_millis(300));
-            let Some(found) = strategy::discover_strategies(&self.dir, self.game_filter)
-                .into_iter()
-                .find(|s| s.name == self.previous || s.file_name == self.previous)
+            let Some(found) =
+                strategy::discover_strategies(&self.dir, self.game_filter, self.youtube_ws)
+                    .into_iter()
+                    .find(|s| s.name == self.previous || s.file_name == self.previous)
             else {
                 eprintln!("restore: стратегия «{}» не найдена", self.previous);
                 return;
@@ -44,8 +46,11 @@ mod tests {
             } else {
                 found.args
             };
-            let winws = self.dir.join("bin").join("winws.exe");
-            match engine::Engine::install(&winws.to_string_lossy(), &args, &found.name) {
+            let Some(engine) = crate::runtime::engine_binary(&self.dir) else {
+                eprintln!("restore: движок обхода не найден");
+                return;
+            };
+            match engine::Engine::install(&engine.to_string_lossy(), &args, &found.name) {
                 Ok(()) => println!(
                     "restore: служба zapret поднята со стратегией «{}»",
                     found.name
@@ -60,7 +65,7 @@ mod tests {
     fn live_bench() {
         let dir = config::runtime_dir();
         assert!(
-            dir.join("bin").join("winws.exe").exists(),
+            crate::runtime::engine_binary(&dir).is_some(),
             "runtime отсутствует"
         );
         let cfg = config::load_config();
@@ -77,16 +82,17 @@ mod tests {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
-        let candidates: Vec<Candidate> = strategy::discover_strategies(&dir, cfg.game_filter)
-            .into_iter()
-            .take(limit)
-            .map(|s| Candidate {
-                name: s.name,
-                parent: None,
-                args: s.args,
-                source: CandidateSource::Official,
-            })
-            .collect();
+        let candidates: Vec<Candidate> =
+            strategy::discover_strategies(&dir, cfg.game_filter, cfg.youtube_ws_mode())
+                .into_iter()
+                .take(limit)
+                .map(|s| Candidate {
+                    name: s.name,
+                    parent: None,
+                    args: s.args,
+                    source: CandidateSource::Official,
+                })
+                .collect();
         assert!(candidates.len() >= 2, "нужно минимум две стратегии");
 
         // Restores the service on success, failure and panic.
@@ -94,6 +100,7 @@ mod tests {
             dir: dir.clone(),
             previous: cfg.last_strategy.clone(),
             game_filter: cfg.game_filter,
+            youtube_ws: cfg.youtube_ws_mode(),
             flashscore: cfg.flashscore_bypass,
         };
 

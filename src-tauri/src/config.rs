@@ -47,6 +47,58 @@ impl GameFilter {
     }
 }
 
+/// YouTube-over-WebSocket handling of flowseal-zapret 2.0.0. The mode names and
+/// their meaning are the runtime's own (`service.bat`, menu item "YouTube WS");
+/// the app mirrors them instead of inventing a second vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum YoutubeWsMode {
+    Disabled,
+    /// Fake ClientHello plus a disordered split of the ClientHello.
+    #[serde(rename = "ws-fake")]
+    Fake,
+    /// Disordered split; the runtime's default.
+    #[default]
+    #[serde(rename = "ws-disorder")]
+    Disorder,
+    /// Disordered split at a second set of positions.
+    #[serde(rename = "ws-disorder2")]
+    Disorder2,
+}
+
+impl YoutubeWsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            YoutubeWsMode::Disabled => "disabled",
+            YoutubeWsMode::Fake => "ws-fake",
+            YoutubeWsMode::Disorder => "ws-disorder",
+            YoutubeWsMode::Disorder2 => "ws-disorder2",
+        }
+    }
+
+    /// Accepts any spelling the runtime file or a hand-edited config may contain.
+    /// The config field uses it through [`deserialize_youtube_ws`], so one unknown
+    /// word cannot discard the whole `config.json`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" => Some(YoutubeWsMode::Disabled),
+            "ws-fake" | "fake" => Some(YoutubeWsMode::Fake),
+            "ws-disorder" | "disorder" | "on" => Some(YoutubeWsMode::Disorder),
+            "ws-disorder2" | "disorder2" => Some(YoutubeWsMode::Disorder2),
+            _ => None,
+        }
+    }
+}
+
+/// Lenient deserializer for the stored mode: an unknown value becomes `None`
+/// (adopt the runtime file) instead of failing the whole config struct.
+fn deserialize_youtube_ws<'de, D>(deserializer: D) -> Result<Option<YoutubeWsMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|text| YoutubeWsMode::parse(&text)))
+}
+
 /// Settings of the bundled Telegram MTProto-over-WebSocket proxy
 /// (headless build of Flowseal/tg-ws-proxy).
 ///
@@ -240,6 +292,11 @@ pub struct AppConfig {
     pub check_updates: bool,
     pub flashscore_bypass: bool,
     pub game_filter: GameFilter,
+    /// YouTube-over-WebSocket mode. `None` means "not chosen in the app yet": the
+    /// value saved by the runtime's own menu (`utils\youtube_ws.enabled`) is
+    /// adopted on load.
+    #[serde(default, deserialize_with = "deserialize_youtube_ws")]
+    pub youtube_ws: Option<YoutubeWsMode>,
     pub runtime_version: String,
     /// How many mutants `run_search` generates.
     pub bench_budget: usize,
@@ -268,6 +325,7 @@ impl Default for AppConfig {
             check_updates: true,
             flashscore_bypass: true,
             game_filter: GameFilter::Disabled,
+            youtube_ws: None,
             runtime_version: String::new(),
             bench_budget: 40,
             apply_auto_rollback: true,
@@ -279,6 +337,13 @@ impl Default for AppConfig {
             tgws: TgwsConfig::default(),
             xray: XrayConfig::default(),
         }
+    }
+}
+
+impl AppConfig {
+    /// Stored YouTube WS mode, or the upstream default before the user chose one.
+    pub fn youtube_ws_mode(&self) -> YoutubeWsMode {
+        self.youtube_ws.unwrap_or_default()
     }
 }
 
@@ -306,7 +371,13 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    resolve_runtime_dir(&app_dir(), &load_config().runtime_path)
+    runtime_dir_from(&load_config())
+}
+
+/// Same as [`runtime_dir`] for a config that is already in memory: `load_config`
+/// needs it to find the runtime settings, so the two must not call each other.
+fn runtime_dir_from(cfg: &AppConfig) -> PathBuf {
+    resolve_runtime_dir(&app_dir(), &cfg.runtime_path)
 }
 
 /// Folder that holds the headless Telegram proxy binary, its log and its
@@ -351,7 +422,7 @@ pub fn prepare_runtime_dir(path: &std::path::Path) -> Result<(), String> {
     fs::write(&probe, b"").map_err(|e| format!("Папка недоступна для записи: {e}"))?;
     let _ = fs::remove_file(&probe);
 
-    let has_runtime = path.join("bin").join("winws.exe").exists();
+    let has_runtime = crate::runtime::engine_binary(path).is_some();
     if !has_runtime {
         let non_empty = fs::read_dir(path)
             .map_err(|e| e.to_string())?
@@ -420,10 +491,16 @@ pub fn theme_is_dark(_theme: &str) -> bool {
 }
 
 pub fn load_config() -> AppConfig {
-    match fs::read_to_string(config_path()) {
+    let mut cfg = match fs::read_to_string(config_path()) {
         Ok(text) => parse_config(&text).unwrap_or_default(),
         Err(_) => AppConfig::default(),
+    };
+    // A config written before the 2.0.0 runtime has no stored choice. Adopt the
+    // mode the runtime's own menu saved instead of silently overriding it.
+    if cfg.youtube_ws.is_none() {
+        cfg.youtube_ws = Some(crate::youtube_ws::read_mode(&runtime_dir_from(&cfg)));
     }
+    cfg
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
@@ -544,6 +621,15 @@ mod tests {
     }
 
     #[test]
+    fn prepare_accepts_the_2_0_runtime_layout() {
+        let dir = temp_dir("runtime-2");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin").join(crate::runtime::LUA_ENGINE), b"exe").unwrap();
+        assert!(prepare_runtime_dir(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prepare_rejects_an_unrelated_non_empty_folder() {
         let dir = temp_dir("foreign");
         fs::write(dir.join("notes.txt"), b"not a runtime").unwrap();
@@ -556,6 +642,18 @@ mod tests {
         let config = parse_config("\u{feff}{\"bench_budget\":37}").unwrap();
         assert_eq!(config.bench_budget, 37);
         assert!(config.check_app_updates);
+    }
+
+    #[test]
+    fn unknown_youtube_ws_value_does_not_reset_the_config() {
+        let config = parse_config(r#"{"bench_budget": 37, "youtube_ws": "on"}"#).unwrap();
+        assert_eq!(config.youtube_ws_mode(), YoutubeWsMode::Disorder);
+        assert_eq!(config.bench_budget, 37);
+
+        // An unknown word is "not chosen yet", not a broken config.
+        let config = parse_config(r#"{"bench_budget": 37, "youtube_ws": "bogus"}"#).unwrap();
+        assert_eq!(config.youtube_ws, None);
+        assert_eq!(config.bench_budget, 37);
     }
 
     #[test]

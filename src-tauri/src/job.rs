@@ -1,7 +1,8 @@
 //! Kernel-level ownership of the child processes the app spawns.
 //!
-//! The Telegram proxy and the short-lived `winws.exe` instances of a strategy
-//! search must never outlive the app, but the cleanup itself must not depend on
+//! The Telegram proxy and the short-lived engine processes (`winws.exe` or
+//! `winws2.exe`) of a strategy search must never outlive the app, but the
+//! cleanup itself must not depend on
 //! external tools. During Windows shutdown a freshly created process can no
 //! longer initialize its DLLs and dies with `0xc0000142` — that is the
 //! "taskkill.exe — Ошибка приложения" dialog a user sees on logoff. A job

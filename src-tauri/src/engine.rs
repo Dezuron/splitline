@@ -20,6 +20,40 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Quotes one argument for the service `binPath` the way `CommandLineToArgvW`
+/// parses it: arguments with spaces or tabs are wrapped, backslashes before a
+/// quote are doubled, and a trailing backslash cannot escape the closing quote.
+/// `Command::args` uses the same rules, so a dry-run and the installed service
+/// receive identical arguments.
+fn quote_arg(arg: &str) -> String {
+    if !arg.contains([' ', '\t']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes));
+    out.push('"');
+    out
+}
+
 /// Current state of a service, read through the Service Control Manager.
 /// `None` means the service does not exist (or cannot be queried).
 ///
@@ -154,8 +188,9 @@ impl Engine {
             .unwrap_or(false)
     }
 
-    /// Install winws as the `zapret` Windows service (start=auto) and start it.
-    /// Mirrors service.bat: cleanup -> sc create -> sc start -> remember strategy.
+    /// Install the engine (1.x `winws.exe` or 2.0.0 `winws2.exe`) as the `zapret`
+    /// Windows service (start=auto) and start it. Mirrors service.bat:
+    /// cleanup -> sc create -> sc start -> remember strategy.
     pub fn install(exe: &str, args: &[String], strategy: &str) -> Result<(), String> {
         // `sc.exe`/`netsh.exe` cannot start while the session is ending: the
         // loader fails with 0xc0000142 and Windows shows an error dialog.
@@ -172,8 +207,13 @@ impl Engine {
         );
 
         // binPath value must be a single sc argument: outer quotes wrapping the
-        // inner-quoted exe path and the arguments.
-        let bin_path = format!("\"\\\"{exe}\\\" {}\"", args.join(" "));
+        // inner-quoted exe path and the arguments. Arguments are quoted exactly the
+        // way `Command::args` quotes them for a direct spawn — otherwise a profile
+        // name like `--name=Domain Quic`, or a runtime path with a space, reaches
+        // the engine split in two parts. `verify_args` checks the same command line
+        // that the service will run only because of this.
+        let quoted: Vec<String> = args.iter().map(|arg| quote_arg(arg)).collect();
+        let bin_path = format!("\"\\\"{exe}\\\" {}\"", quoted.join(" "));
 
         // `sc delete` is asynchronous: the service is only "marked for deletion"
         // until its last handle closes, so `sc create` can briefly fail with 1072.
@@ -275,14 +315,84 @@ impl Engine {
         let _ = stop_service_named(SERVICE_NAME);
     }
 
-    /// Kill any winws.exe process by image name (fallback for orphaned processes).
+    /// Kill any engine process by image name (fallback for orphaned processes).
+    /// Both names are covered: 1.x runs `winws.exe`, 2.0.0 runs `winws2.exe`, and
+    /// a stale process of either one holds WinDivert and blocks the next start.
     /// Runs synchronously: the bench has to be sure the previous candidate is gone
     /// before the next one starts.
     pub fn kill_by_image() {
-        let _ = Self::run("taskkill.exe", &["/IM", "winws.exe", "/F"]);
+        let _ = Self::run(
+            "taskkill.exe",
+            &[
+                "/IM",
+                crate::runtime::LEGACY_ENGINE,
+                "/IM",
+                crate::runtime::LUA_ENGINE,
+                "/F",
+            ],
+        );
     }
 
-    /// Start `winws.exe` as an invisible child process with the given arguments.
+    /// Dry-runs the engine with the given arguments. Only the Lua engine supports
+    /// `--dry-run`; it verifies options, profiles and Lua initialisation without
+    /// touching WinDivert, so a rejected profile is caught before a service is
+    /// created (a service that dies on start looks like a broken bypass).
+    pub fn verify_args(exe: &str, args: &[String]) -> Result<(), String> {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--dry-run")
+            .arg("--debug=0")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        sys::hidden(&mut cmd);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось проверить аргументы движка: {e}"))?;
+        // The dry run exits in milliseconds; a hang means a broken Lua init, and the
+        // command is synchronous, so it must not block the UI forever.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(
+                        "Движок обхода не ответил за 10 секунд — проверка аргументов прервана."
+                            .into(),
+                    );
+                }
+                Err(e) => return Err(format!("Не удалось проверить аргументы движка: {e}")),
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Не удалось прочитать ответ движка: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let text = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        let detail = text
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or("движок завершился с ошибкой");
+        Err(detail.to_string())
+    }
+
+    /// Start the engine as an invisible child process with the given arguments.
     /// Used by the bench, which runs candidates without touching the service:
     /// recreating the service (and the WinDivert driver) for every candidate
     /// would be slow and fragile.
@@ -296,15 +406,19 @@ impl Engine {
         if let Some(dir) = std::path::Path::new(exe).parent() {
             cmd.current_dir(dir);
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить winws.exe: {e}"))?;
+        let child = cmd.spawn().map_err(|e| {
+            let name = std::path::Path::new(exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| exe.to_string());
+            format!("Не удалось запустить {name}: {e}")
+        })?;
         // Dies with the app even if it is terminated during shutdown.
         crate::job::adopt(&child);
         Ok(())
     }
 
-    /// Wait until any winws.exe process appears, or the timeout elapses.
+    /// Wait until an engine process appears, or the timeout elapses.
     pub fn wait_winws_ready(timeout: Duration) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < timeout {
@@ -316,10 +430,10 @@ impl Engine {
         false
     }
 
-    /// Whether any winws.exe process is running (snapshot fallback: the bench
-    /// spawns transient processes that are not a service).
+    /// Whether any engine process is running (snapshot fallback: the bench spawns
+    /// transient processes that are not a service, and 2.0.0 uses another image).
     pub fn is_any_winws_running() -> bool {
-        image_running("winws.exe")
+        image_running(crate::runtime::LEGACY_ENGINE) || image_running(crate::runtime::LUA_ENGINE)
     }
 }
 
@@ -351,5 +465,21 @@ mod tests {
         // The test must not touch the real `zapret` service: stopping it would
         // disable the user's bypass.
         assert!(stop_service_named("zapret-ui-nonexistent-service").is_ok());
+    }
+
+    #[test]
+    fn arguments_with_spaces_are_quoted_for_the_service() {
+        // 2.0.0 profiles are named `--name=Domain Quic`: unquoted, the engine would
+        // see two arguments and name the profile `Domain`.
+        assert_eq!(quote_arg("--filter-tcp=443"), "--filter-tcp=443");
+        assert_eq!(quote_arg("--name=Domain Quic"), r#""--name=Domain Quic""#);
+        assert_eq!(
+            quote_arg(r"C:\rt with space\lua\blobs.lua"),
+            r#""C:\rt with space\lua\blobs.lua""#
+        );
+        // A trailing backslash must not escape the closing quote.
+        assert_eq!(quote_arg(r"dir with space\"), r#""dir with space\\""#);
+        // Quotes inside an argument are escaped, not closed.
+        assert_eq!(quote_arg(r#"say "hi" now"#), r#""say \"hi\" now""#);
     }
 }
