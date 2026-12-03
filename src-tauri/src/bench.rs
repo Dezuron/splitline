@@ -108,27 +108,34 @@ pub struct BenchSummary {
 }
 
 /// Everything the bench needs from the outside world. The production harness
-/// spawns `winws.exe` and shells out to `curl`; tests substitute a fake one.
+/// spawns the engine (`winws.exe` or `winws2.exe`) and shells out to `curl`;
+/// tests substitute a fake one.
 pub trait Harness {
     fn start(&self, args: &[String]) -> Result<(), String>;
     fn stop(&self);
     fn probe(&self, targets: &[Target], timeout: Duration) -> Vec<HostProbe>;
 }
 
-/// Production harness: runs each candidate as a short-lived `winws.exe` process
-/// instead of reinstalling the Windows service for every strategy.
+/// Production harness: runs each candidate as a short-lived engine process
+/// (`winws.exe` on 1.x, `winws2.exe` on 2.0.0+) instead of reinstalling the
+/// Windows service for every strategy.
 pub struct WinwsHarness {
     pub exe: String,
+    /// Engine file name, used in user-facing progress errors.
+    pub label: String,
 }
 
 impl WinwsHarness {
     pub fn new(runtime_dir: &std::path::Path) -> Self {
+        let path = crate::runtime::engine_binary(runtime_dir)
+            .unwrap_or_else(|| runtime_dir.join("bin").join(crate::runtime::LEGACY_ENGINE));
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "движок обхода".to_string());
         Self {
-            exe: runtime_dir
-                .join("bin")
-                .join("winws.exe")
-                .to_string_lossy()
-                .to_string(),
+            exe: path.to_string_lossy().to_string(),
+            label,
         }
     }
 }
@@ -139,12 +146,12 @@ impl Harness for WinwsHarness {
         crate::engine::Engine::kill_by_image();
         crate::engine::Engine::spawn_transient(&self.exe, args)?;
         if !crate::engine::Engine::wait_winws_ready(Duration::from_secs(3)) {
-            return Err("winws.exe не запустился".into());
+            return Err(format!("{} не запустился", self.label));
         }
         // Give the driver a moment to attach its filters before probing.
         std::thread::sleep(Duration::from_millis(500));
         if !crate::engine::Engine::is_any_winws_running() {
-            return Err("winws.exe завершился сразу после запуска".into());
+            return Err(format!("{} завершился сразу после запуска", self.label));
         }
         Ok(())
     }

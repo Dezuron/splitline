@@ -6,8 +6,9 @@ pub fn set_strategy(state: State<'_, AppState>, name: String) -> AppResult<()> {
     let previous = lock_config(&state).last_strategy.clone();
     let was_running = current_running(&state);
     let game_filter = lock_config(&state).game_filter;
+    let youtube_ws = lock_config(&state).youtube_ws_mode();
     // Resolve before persisting: a typo must not survive as `last_strategy`.
-    let (resolved, _args, _) = resolve_strategy(&name, game_filter)?;
+    let (resolved, _args, _) = resolve_strategy(&name, game_filter, youtube_ws)?;
     {
         let mut cfg = lock_config(&state);
         cfg.last_strategy = resolved.clone();
@@ -39,9 +40,10 @@ pub fn set_strategy(state: State<'_, AppState>, name: String) -> AppResult<()> {
 fn resolve_strategy(
     name: &str,
     game_filter: GameFilter,
+    youtube_ws: YoutubeWsMode,
 ) -> Result<(String, Vec<String>, bool), String> {
     let dir = config::runtime_dir();
-    if let Some(found) = strategy::discover_strategies(&dir, game_filter)
+    if let Some(found) = strategy::discover_strategies(&dir, game_filter, youtube_ws)
         .into_iter()
         .find(|s| s.name == name || s.file_name == name)
     {
@@ -61,19 +63,30 @@ pub(crate) fn start_inner(state: &AppState, name: Option<&str>) -> Result<(), St
         .map(|s| s.to_string())
         .unwrap_or_else(|| cfg.last_strategy.clone());
     let game_filter = game_filter_of(&cfg);
-    let flashscore_bypass = cfg.flashscore_bypass;
+    let youtube_ws = cfg.youtube_ws_mode();
     drop(cfg);
 
     let dir = config::runtime_dir();
     let (resolved_name, strategy_args, is_generated) =
-        resolve_strategy(&strategy_name, game_filter)?;
+        resolve_strategy(&strategy_name, game_filter, youtube_ws)?;
 
-    let winws = dir.join("bin").join("winws.exe");
-    if !winws.exists() {
-        return Err("winws.exe не найден в runtime. Сначала обновите runtime.".into());
+    // 2.0.0 ships `winws2.exe`; 1.x keeps `winws.exe` as the rollback path.
+    let Some(engine_path) = runtime::engine_binary(&dir) else {
+        return Err(
+            "Движок обхода не найден в папке flowseal-zapret. Сначала обновите runtime.".into(),
+        );
+    };
+    let engine_exe = engine_path.to_string_lossy().to_string();
+
+    // Keep the runtime's own menu in sync with the app's choice (best effort:
+    // the app parses strategies from its config, so a failure is not fatal).
+    if runtime::is_lua_engine(&dir) {
+        if let Err(err) = crate::youtube_ws::write_mode(&dir, youtube_ws) {
+            eprintln!("youtube-ws: {err}");
+        }
     }
 
-    // Make sure the user-list files exist (winws exits if a referenced list is missing).
+    // Make sure the user-list files exist (the engine exits if a referenced list is missing).
     ensure_user_lists(&dir);
 
     // generated.json is user-writable; re-validate it at apply time instead of
@@ -84,14 +97,18 @@ pub(crate) fn start_inner(state: &AppState, name: Option<&str>) -> Result<(), St
         })?;
     }
 
-    let args = if flashscore_bypass {
-        strategy::with_flashscore_section(&strategy_args, &dir)
-    } else {
-        strategy_args
-    };
+    let args = strategy_args;
 
-    // Install and start winws as the "zapret" Windows service (like service.bat).
-    engine::Engine::install(&winws.to_string_lossy(), &args, &resolved_name)?;
+    // The Lua engine only reports bad arguments at startup, and a rejected
+    // profile means a service that dies immediately. `--dry-run` catches that
+    // before the service exists and keeps the error readable.
+    if runtime::is_lua_engine(&dir) {
+        engine::Engine::verify_args(&engine_exe, &args)
+            .map_err(|err| format!("Движок обхода отклонил стратегию «{resolved_name}»: {err}"))?;
+    }
+
+    // Install and start the engine as the "zapret" Windows service (like service.bat).
+    engine::Engine::install(&engine_exe, &args, &resolved_name)?;
 
     {
         let mut cfg = lock_config(state);

@@ -37,6 +37,7 @@ import {
   setCheckAppUpdates,
   setGameFilter,
   setTheme,
+  setYoutubeWs,
   status,
   tgwsBusy,
   tgwsChecking,
@@ -45,7 +46,6 @@ import {
   tgwsUpdate,
   toggleAutostart,
   toggleCheckUpdates,
-  toggleFlashscore,
   updateInfo,
   updateProgress,
 } from "../store";
@@ -257,13 +257,6 @@ onMounted(() => {
         @change="toggleCheckUpdates"
       />
       <Toggle
-        label="Обход Flashscore"
-        hint="Домены Flashscore вместе с выбранной стратегией"
-        :checked="config?.flashscore_bypass"
-        :disabled="busy"
-        @change="toggleFlashscore"
-      />
-      <Toggle
         label="Применять лучшую после проверки"
         hint="Автоматически включать стратегию с баллом 90 и выше"
         :checked="config?.bench_auto_apply"
@@ -282,6 +275,29 @@ onMounted(() => {
           <option value="tcp">Только TCP</option>
           <option value="udp">Только UDP</option>
         </select>
+      </label>
+
+      <label class="field">
+        <span class="field-label">YouTube через WebSocket</span>
+        <select
+          class="select"
+          :value="config?.youtube_ws ?? 'ws-disorder'"
+          :disabled="!config?.youtube_ws_supported"
+          :title="
+            config?.youtube_ws_supported
+              ? 'Помогает, когда YouTube открывается нестабильно: DPI режет WebSocket-потоки по размеру окна'
+              : 'Появится после обновления flowseal-zapret до 2.0.0'
+          "
+          @change="setYoutubeWs(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="disabled">Отключено</option>
+          <option value="ws-disorder">Обычный (рекомендуется)</option>
+          <option value="ws-fake">Усиленный</option>
+          <option value="ws-disorder2">Альтернативный</option>
+        </select>
+        <span v-if="!config?.youtube_ws_supported" class="muted">
+          Нужен flowseal-zapret 2.0.0.
+        </span>
       </label>
 
       <div class="field">

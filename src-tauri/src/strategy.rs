@@ -1,4 +1,4 @@
-use crate::config::GameFilter;
+use crate::config::{GameFilter, YoutubeWsMode};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,11 @@ pub struct Strategy {
     pub args: Vec<String>,
 }
 
-pub fn discover_strategies(runtime_dir: &Path, game_filter: GameFilter) -> Vec<Strategy> {
+pub fn discover_strategies(
+    runtime_dir: &Path,
+    game_filter: GameFilter,
+    youtube_ws: YoutubeWsMode,
+) -> Vec<Strategy> {
     let mut out: Vec<Strategy> = Vec::new();
     let Ok(entries) = fs::read_dir(runtime_dir) else {
         return out;
@@ -23,7 +27,7 @@ pub fn discover_strategies(runtime_dir: &Path, game_filter: GameFilter) -> Vec<S
         if !file_name.ends_with(".bat") || file_name.to_lowercase().starts_with("service") {
             continue;
         }
-        if let Some(args) = parse_strategy_args(&path, runtime_dir, game_filter) {
+        if let Some(args) = parse_strategy_args(&path, runtime_dir, game_filter, youtube_ws) {
             out.push(Strategy {
                 name: file_name.trim_end_matches(".bat").to_string(),
                 file_name: file_name.to_string(),
@@ -36,138 +40,107 @@ pub fn discover_strategies(runtime_dir: &Path, game_filter: GameFilter) -> Vec<S
     out
 }
 
-/// Flashscore hosts served from the project's own nginx (`flashscorekz.com`).
-/// The DPI answers every `fake`-based profile here with an immediate RST, so only
-/// a reordering multi-split opens them; `flashscore.ninja` is not blocked at all
-/// but survives the same profile unharmed.
-pub const FLASHSCORE_REORDER_DOMAINS: &str = "flashscorekz.com,flashscore.com.ua,flashscore.ninja";
-
-/// Flashscore hosts served from Google Cloud (`www.flashscore.com`) and Cloudflare
-/// (`static.flashscore.com` — every logo, flag and icon). A reordering multi-split
-/// opens the handshake but lets concurrent HTTP/2 streams on these hosts collapse
-/// mid-flight, so they get a fake split with a sequence-overlap pattern instead.
-pub const FLASHSCORE_FAKE_SPLIT_DOMAINS: &str = "flashscore.com";
-
-/// ClientHello of an unrelated site, shipped by the zapret runtime in `bin/`. It is
-/// used as both the fake TLS record and the sequence-overlap pattern: the DPI
-/// reassembles a harmless SNI while the server still receives the real request.
-const FAKE_TLS_CLIENTHELLO: &str = "tls_clienthello_max_ru.bin";
-
-/// Injects highest-priority winws profiles for the Flashscore hosts so they can be
-/// combined with any updatable strategy. The zone is blocked by SNI, but the hosts
-/// sit behind different stacks and need different desyncs, so two profiles are
-/// injected: a reordering multi-split for the nginx hosts and a fake split for the
-/// Cloudflare/Google ones (see the constants above for the measurements behind it).
-pub fn with_flashscore_section(args: &[String], runtime_dir: &Path) -> Vec<String> {
-    let lists = runtime_dir.join("lists");
-    let bin = runtime_dir.join("bin");
-    let excludes: Vec<String> = ["list-exclude.txt", "list-exclude-user.txt"]
-        .iter()
-        .map(|name| format!("--hostlist-exclude={}", lists.join(name).to_string_lossy()))
-        .collect();
-
-    let reorder_profile = [
-        "--dpi-desync=multidisorder".to_string(),
-        "--dpi-desync-split-pos=1,midsld".to_string(),
-        "--dpi-desync-fooling=ts".to_string(),
-        "--dpi-desync-repeats=4".to_string(),
-    ];
-    let pattern = bin.join(FAKE_TLS_CLIENTHELLO);
-    let pattern_path = pattern.to_string_lossy().to_string();
-    let fake_split_profile = if pattern.exists() {
-        vec![
-            "--dpi-desync=fake,multisplit".to_string(),
-            "--dpi-desync-split-pos=1".to_string(),
-            "--dpi-desync-split-seqovl=664".to_string(),
-            "--dpi-desync-fooling=ts".to_string(),
-            "--dpi-desync-repeats=8".to_string(),
-            format!("--dpi-desync-split-seqovl-pattern={pattern_path}"),
-            format!("--dpi-desync-fake-tls={pattern_path}"),
-        ]
-    } else {
-        // winws exits when a referenced desync file is missing, which would take the
-        // whole bypass down. Fall back to the file-free reorder profile instead.
-        reorder_profile.to_vec()
-    };
-
-    let mut section = vec![
-        "--filter-tcp=80,443".to_string(),
-        format!("--hostlist-domains={FLASHSCORE_REORDER_DOMAINS}"),
-    ];
-    section.extend(excludes.iter().cloned());
-    section.extend(reorder_profile);
-    section.push("--new".to_string());
-    section.push("--filter-tcp=80,443".to_string());
-    section.push(format!(
-        "--hostlist-domains={FLASHSCORE_FAKE_SPLIT_DOMAINS}"
-    ));
-    section.extend(excludes);
-    section.extend(fake_split_profile);
-
-    match args.iter().position(|a| a.starts_with("--filter-")) {
-        Some(idx) => {
-            let mut out = Vec::with_capacity(args.len() + section.len() + 1);
-            out.extend_from_slice(&args[..idx]);
-            out.append(&mut section);
-            out.push("--new".to_string());
-            out.extend_from_slice(&args[idx..]);
-            out
-        }
-        None => {
-            let mut out = args.to_vec();
-            if !out.is_empty() {
-                out.push("--new".to_string());
-            }
-            out.append(&mut section);
-            out
-        }
-    }
-}
-
 pub fn parse_strategy_args(
     bat_path: &Path,
     runtime_dir: &Path,
     game_filter: GameFilter,
+    youtube_ws: YoutubeWsMode,
 ) -> Option<Vec<String>> {
     let content = fs::read_to_string(bat_path).ok()?;
-    let joined = join_continuations(&content);
+    let body = engine_body(&content)?;
+    let rest = body.trim_start_matches('"').trim_start().to_string();
 
-    let start = joined.find("winws.exe")?;
-    let mut rest = joined[start + "winws.exe".len()..].to_string();
-    // strip the closing quote of the path and following whitespace
-    rest = rest.trim_start_matches('"').trim_start().to_string();
-
-    // Match bat semantics: BIN/LISTS/%~dp0 end with a trailing backslash.
+    // Match bat semantics: BIN/LISTS/LUA/%~dp0 end with a trailing backslash.
     let bin = format!("{}\\", runtime_dir.join("bin").to_string_lossy());
     let lists = format!("{}\\", runtime_dir.join("lists").to_string_lossy());
+    let lua = format!("{}\\", runtime_dir.join("lua").to_string_lossy());
     let root = format!("{}\\", runtime_dir.to_string_lossy());
+    let ws = crate::youtube_ws::args(runtime_dir, youtube_ws);
 
     let mut expanded = rest
         .replace("%BIN%", &bin)
         .replace("%LISTS%", &lists)
+        .replace("%LUA%", &lua)
+        .replace("%YoutubeWSOptions%", &ws.options)
+        .replace("%YoutubeWSProfile%", &ws.profile)
         .replace("%GameFilterTCP%", game_filter.tcp_value())
         .replace("%GameFilterUDP%", game_filter.udp_value())
         .replace("%~dp0", &root)
         .replace("^!", "!")
         .replace("^^", "^");
 
-    // cmd line continuations: a trailing '^' followed by nothing continues next line.
-    // handled in join_continuations already; remaining '^' escapes are resolved above.
-
     expanded = expanded.trim().to_string();
     Some(tokenize(&expanded))
 }
 
-/// Join lines where a line ends with `^` (cmd line continuation).
-fn join_continuations(content: &str) -> String {
-    let mut out = String::new();
-    for line in content.lines() {
-        let trimmed_end = line.trim_end();
-        let text = trimmed_end.strip_suffix('^').unwrap_or(line);
-        out.push_str(text);
-        out.push(' ');
+/// The engine command line of a `.bat`: everything after the executable name on
+/// the `start` line, including the `^` continuations that follow it.
+///
+/// Scanning for the `start` line instead of the first `winws*.exe` mention keeps a
+/// commented-out or documented engine name (`:: winws2.exe ...`) from shifting the
+/// arguments.
+fn engine_body(content: &str) -> Option<String> {
+    let mut lines = content.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start().trim_start_matches('@');
+        let is_start = trimmed
+            .get(..5)
+            .map(|prefix| prefix.eq_ignore_ascii_case("start"))
+            .unwrap_or(false);
+        if !is_start {
+            continue;
+        }
+        let Some(end) = engine_end(line) else {
+            continue;
+        };
+
+        // `service.bat` parses the launch line with `for /f`, which skips blank
+        // lines, and an official 2.0.0 `.bat` has one right after `start ... ^`.
+        // A blank line therefore must not end the command: only a line without a
+        // trailing caret does.
+        let mut body = String::new();
+        let mut piece = line[end..].to_string();
+        loop {
+            let trimmed_end = piece.trim_end();
+            let continued = trimmed_end.ends_with('^');
+            // Exactly one caret is the continuation marker; a `^^` pair is a
+            // literal caret and stays.
+            let text = trimmed_end.strip_suffix('^').unwrap_or(trimmed_end);
+            if !text.trim().is_empty() {
+                body.push_str(text);
+                body.push(' ');
+            }
+            if !continued {
+                break;
+            }
+            loop {
+                match lines.next() {
+                    Some(next) if next.trim().is_empty() => continue,
+                    Some(next) => {
+                        piece = next.to_string();
+                        break;
+                    }
+                    None => return Some(body),
+                }
+            }
+        }
+        return Some(body);
     }
-    out
+    None
+}
+
+/// Offset right after the engine executable name.
+/// 1.x ships `winws.exe`, 2.0.0 renamed it to `winws2.exe`.
+fn engine_end(line: &str) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for marker in [crate::runtime::LUA_ENGINE, crate::runtime::LEGACY_ENGINE] {
+        if let Some(pos) = line.find(marker) {
+            if best.map(|(found, _)| pos < found).unwrap_or(true) {
+                best = Some((pos, marker.len()));
+            }
+        }
+    }
+    best.map(|(pos, len)| pos + len)
 }
 
 /// Tokenize respecting double quotes; strip quote chars, keep `key=value` intact.

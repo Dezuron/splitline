@@ -67,6 +67,7 @@ enum MutKind {
     Ttl,
     Desync,
     FakeFile,
+    LuaDesync,
 }
 
 fn mutable_kind(key: &str) -> Option<MutKind> {
@@ -82,6 +83,8 @@ fn mutable_kind(key: &str) -> Option<MutKind> {
         | "--dpi-desync-fake-http"
         | "--dpi-desync-fake-syndata"
         | "--dpi-desync-split-seqovl-pattern" => Some(MutKind::FakeFile),
+        // 2.0.0 has no `--dpi-desync*`: a whole Lua call is one token.
+        "--lua-desync" => Some(MutKind::LuaDesync),
         _ => None,
     }
 }
@@ -139,6 +142,7 @@ pub fn generate(
     }
 
     let mut rng = Rng::new(rng_seed);
+    let blobs = lua_blob_names(runtime_dir);
     let desync_values: Vec<String> = {
         let mut set = HashSet::new();
         for seed in seeds {
@@ -163,7 +167,7 @@ pub fn generate(
         attempts += 1;
         let seed = &seeds[rng.below(seeds.len())];
         let mut args = seed.args.clone();
-        let descriptions = mutate(&mut args, &mut rng, &desync_values, runtime_dir);
+        let descriptions = mutate(&mut args, &mut rng, &desync_values, &blobs, runtime_dir);
         if descriptions.is_empty() {
             continue;
         }
@@ -201,6 +205,7 @@ fn mutate(
     args: &mut [String],
     rng: &mut Rng,
     desync_values: &[String],
+    blobs: &[String],
     runtime_dir: &Path,
 ) -> Vec<String> {
     let mutable: Vec<usize> = args
@@ -262,6 +267,14 @@ fn mutate(
                     None
                 }
             }
+            MutKind::LuaDesync => {
+                let Some((new_value, description)) = mutate_lua_desync(&old, rng, blobs) else {
+                    continue;
+                };
+                args[index] = format!("{key}={new_value}");
+                descriptions.push(description);
+                continue;
+            }
         };
         let Some(new_value) = new_value else {
             continue;
@@ -302,6 +315,80 @@ fn fake_files(runtime_dir: &Path, prefix: &str) -> Vec<String> {
     files
 }
 
+fn lua_blob_names(runtime_dir: &Path) -> Vec<String> {
+    // blobs.lua is a plain table of `NAME = "file.bin",` lines. Reading the names
+    // from there keeps mutations inside the blobs the runtime actually ships.
+    let text =
+        std::fs::read_to_string(runtime_dir.join("lua").join("blobs.lua")).unwrap_or_default();
+    let mut names: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("--"))
+        .filter_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let name = name.trim();
+            let known = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && value.trim().ends_with(".bin\",");
+            known.then(|| name.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Mutates one `--lua-desync` call: the function stays, one of its parameters gets
+/// a new value from the pools. Unknown functions and parameters are left alone, so
+/// a candidate never turns a valid call into a different action.
+fn mutate_lua_desync(value: &str, rng: &mut Rng, blobs: &[String]) -> Option<(String, String)> {
+    let mut parts: Vec<String> = value.split(':').map(str::to_string).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let params: Vec<usize> = (1..parts.len())
+        .filter(|index| parts[*index].contains('='))
+        .collect();
+    if params.is_empty() {
+        return None;
+    }
+
+    // A parameter may already hold the pool value; retry instead of giving up.
+    for _ in 0..4 {
+        let index = params[rng.below(params.len())];
+        let Some((key, old)) = parts[index].split_once('=') else {
+            continue;
+        };
+        let key = key.to_string();
+        let old = old.to_string();
+        let new = match key.as_str() {
+            "pos" => pick_other(rng, SPLIT_POS_VALUES, &old),
+            "seqovl" => pick_other(rng, SEQOVL_VALUES, &old),
+            "repeats" => pick_other(rng, REPEATS_VALUES, &old),
+            "blob" | "seqovl_pattern" => pick_other(rng, blobs, &old),
+            _ => None,
+        };
+        let Some(new) = new else {
+            continue;
+        };
+        parts[index] = format!("{key}={new}");
+        return Some((parts.join(":"), format!("lua-desync {key}: {old} → {new}")));
+    }
+    None
+}
+
+fn pick_other<'a, T: AsRef<str>>(rng: &mut Rng, pool: &'a [T], current: &str) -> Option<&'a str> {
+    let choices: Vec<&T> = pool
+        .iter()
+        .filter(|value| value.as_ref() != current)
+        .collect();
+    if choices.is_empty() {
+        None
+    } else {
+        Some(choices[rng.below(choices.len())].as_ref())
+    }
+}
+
 pub fn validate_args(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err("Пустые аргументы стратегии.".into());
@@ -325,6 +412,16 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
         let Some((key, value)) = arg.split_once('=') else {
             continue;
         };
+        // `--lua-init=@file` loads a script; `--lua-init=<code>` is inline Lua and
+        // has nothing to check on disk.
+        if key == "--lua-init" {
+            if let Some(path) = value.strip_prefix('@') {
+                if !path.is_empty() && !Path::new(path).exists() {
+                    return Err(format!("Файл Lua не найден: {path}"));
+                }
+            }
+            continue;
+        }
         if PATH_KEYS.contains(&key) && !value.is_empty() && !Path::new(value).exists() {
             return Err(format!("Файл не найден: {value}"));
         }
@@ -586,6 +683,95 @@ mod tests {
             "--wf-tcp=80,443".to_string(),
         ];
         assert!(validate_args(&args).is_err());
+    }
+
+    fn lua_seed(runtime: &Path) -> Seed {
+        let lists = runtime.join("lists");
+        Seed {
+            name: "general".into(),
+            args: vec![
+                "--wf-tcp-out=80,443".to_string(),
+                "--wf-udp-out=443".to_string(),
+                format!(
+                    "--lua-init=@{}",
+                    runtime.join("lua").join("blobs.lua").to_string_lossy()
+                ),
+                "--template=i".to_string(),
+                "--new".to_string(),
+                "--filter-tcp=443".to_string(),
+                format!(
+                    "--hostlist={}",
+                    lists.join("list-general.txt").to_string_lossy()
+                ),
+                "--payload=tls_client_hello".to_string(),
+                "--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda".to_string(),
+                "--new".to_string(),
+                "--filter-udp=443".to_string(),
+                "--lua-desync=fake:blob=quic_google:repeats=6".to_string(),
+            ],
+        }
+    }
+
+    #[test]
+    fn mutates_lua_desync_for_the_new_engine() {
+        let runtime = fixture_runtime("lua");
+        fs::create_dir_all(runtime.join("lua")).unwrap();
+        fs::write(
+            runtime.join("lua").join("blobs.lua"),
+            "local blobs = {\n\
+             \ttls_4pda = \"tls_clienthello_4pda_to.bin\",\n\
+             \ttls_google = \"tls_clienthello_www_google_com.bin\",\n\
+             \tquic_google = \"quic_initial_www_google_com.bin\",\n\
+             }\n",
+        )
+        .unwrap();
+
+        let generated = generate(&[lua_seed(&runtime)], 10, &runtime, 11, &HashSet::new());
+        assert_eq!(generated.len(), 10, "should reach the budget");
+
+        for candidate in &generated {
+            assert!(
+                validate_args(&candidate.args).is_ok(),
+                "invalid candidate: {:?}",
+                validate_args(&candidate.args)
+            );
+            assert!(
+                !candidate.args.iter().any(|a| a.starts_with("--dpi-desync")),
+                "legacy options must not appear: {:?}",
+                candidate.args
+            );
+            assert!(
+                candidate.mutation.contains("lua-desync"),
+                "mutation must name the Lua call: {}",
+                candidate.mutation
+            );
+            assert_eq!(candidate.args[0], "--wf-tcp-out=80,443");
+            assert_eq!(
+                candidate
+                    .args
+                    .iter()
+                    .filter(|a| a.starts_with("--filter-"))
+                    .count(),
+                2,
+                "both profiles must remain"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn validate_rejects_missing_lua_init() {
+        let runtime = fixture_runtime("lua-missing");
+        let args = vec![
+            "--filter-tcp=443".to_string(),
+            format!(
+                "--lua-init=@{}",
+                runtime.join("lua").join("nope.lua").to_string_lossy()
+            ),
+        ];
+        assert!(validate_args(&args).is_err());
+        let _ = fs::remove_dir_all(&runtime);
     }
 
     #[test]

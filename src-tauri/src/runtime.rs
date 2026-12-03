@@ -8,6 +8,29 @@ use std::time::Duration;
 pub const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
 
+/// 2.0.0 replaced the C engine with the Lua-based one and renamed the binary.
+/// Both names are supported: 1.x runtimes stay usable as a rollback path.
+pub const LUA_ENGINE: &str = "winws2.exe";
+pub const LEGACY_ENGINE: &str = "winws.exe";
+
+/// The bypass engine shipped by the runtime. `winws2.exe` wins when both are
+/// present: it is the engine the current `.bat` files are written for.
+pub fn engine_binary(runtime_dir: &Path) -> Option<PathBuf> {
+    for name in [LUA_ENGINE, LEGACY_ENGINE] {
+        let path = runtime_dir.join("bin").join(name);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// True for the 2.0.0+ runtime, whose strategies speak `--lua-desync` and reject
+/// the old `--dpi-desync*` options.
+pub fn is_lua_engine(runtime_dir: &Path) -> bool {
+    runtime_dir.join("bin").join(LUA_ENGINE).exists()
+}
+
 /// Hard ceiling for a runtime archive: a release is ~10 MB, so anything close to
 /// this is either a mistake or a zip bomb.
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -213,9 +236,9 @@ pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Check if a runtime looks valid (bin/winws.exe exists).
+/// Check if a runtime looks valid (one of the supported engine binaries exists).
 pub fn is_runtime_valid(runtime_dir: &Path) -> bool {
-    runtime_dir.join("bin").join("winws.exe").exists()
+    engine_binary(runtime_dir).is_some()
 }
 
 pub fn runtime_tmp_dir() -> PathBuf {
@@ -276,6 +299,33 @@ mod tests {
         let dir = temp_dir("version-missing");
         assert!(installed_version(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_is_valid_for_both_engines() {
+        let legacy = temp_dir("engine-legacy");
+        fs::create_dir_all(legacy.join("bin")).unwrap();
+        fs::write(legacy.join("bin").join(LEGACY_ENGINE), b"exe").unwrap();
+        assert!(is_runtime_valid(&legacy));
+        assert!(!is_lua_engine(&legacy));
+
+        let lua = temp_dir("engine-lua");
+        fs::create_dir_all(lua.join("bin")).unwrap();
+        fs::write(lua.join("bin").join(LUA_ENGINE), b"exe").unwrap();
+        assert!(is_runtime_valid(&lua));
+        assert!(is_lua_engine(&lua));
+        assert_eq!(
+            engine_binary(&lua).and_then(|p| p.file_name()?.to_str().map(str::to_string)),
+            Some(LUA_ENGINE.to_string())
+        );
+
+        let empty = temp_dir("engine-none");
+        assert!(!is_runtime_valid(&empty));
+        assert!(engine_binary(&empty).is_none());
+
+        for dir in [&legacy, &lua, &empty] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

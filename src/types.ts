@@ -27,8 +27,11 @@ export interface ConfigView {
   autostart: boolean;
   check_updates: boolean;
   check_app_updates: boolean;
-  flashscore_bypass: boolean;
   game_filter: string;
+  /** `disabled`, `ws-fake`, `ws-disorder` or `ws-disorder2`. */
+  youtube_ws: string;
+  /** False for the 1.x runtime, which has no YouTube-over-WebSocket profile. */
+  youtube_ws_supported: boolean;
   runtime_version: string;
   runtime_path: string;
   theme: string;

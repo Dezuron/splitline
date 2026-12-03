@@ -1,13 +1,14 @@
 use super::*;
 
-/// Bench candidates are built from the raw strategy arguments. The Flashscore
-/// profiles the app injects at start-up are hostlist-scoped and cannot affect
-/// Discord/YouTube, so leaving them out keeps the measured args identical to the
-/// parsed `.bat` and avoids injecting them twice into generated candidates.
+/// Bench candidates are built from the raw strategy arguments, exactly as the
+/// `.bat` files produce them.
 fn official_candidates(state: &AppState) -> Vec<Candidate> {
-    let game_filter = lock_config(state).game_filter;
+    let cfg = lock_config(state);
+    let game_filter = cfg.game_filter;
+    let youtube_ws = cfg.youtube_ws_mode();
+    drop(cfg);
     let dir = config::runtime_dir();
-    strategy::discover_strategies(&dir, game_filter)
+    strategy::discover_strategies(&dir, game_filter, youtube_ws)
         .into_iter()
         .map(|s| Candidate {
             name: s.name,
@@ -56,9 +57,8 @@ fn execute_candidates(
     candidates: &[Candidate],
 ) -> Result<bench::BenchOutcome, String> {
     let dir = config::runtime_dir();
-    let winws = dir.join("bin").join("winws.exe");
-    if !winws.exists() {
-        return Err("winws.exe не найден в runtime. Сначала обновите runtime.".into());
+    if runtime::engine_binary(&dir).is_none() {
+        return Err("Движок обхода не найден в runtime. Сначала обновите runtime.".into());
     }
     let targets = probe::load_targets(&dir);
     if targets.is_empty() {

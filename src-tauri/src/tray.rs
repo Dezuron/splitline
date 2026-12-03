@@ -98,7 +98,7 @@ impl TrayState {
 }
 
 /// The same "is it on" the UI shows: the service, or a benchmark's temporary
-/// `winws.exe`.
+/// engine process (`winws.exe` or `winws2.exe`).
 fn zapret_running() -> bool {
     engine::Engine::is_running() || engine::Engine::is_any_winws_running()
 }

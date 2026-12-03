@@ -1,6 +1,6 @@
 use crate::autostart;
 use crate::bench::{self, BaselineGate, BenchSummary, Candidate, CandidateSource, Verdict};
-use crate::config::{self, AppConfig, GameFilter};
+use crate::config::{self, AppConfig, GameFilter, YoutubeWsMode};
 use crate::engine;
 use crate::generator::{self, GeneratedStrategy, Seed};
 use crate::lock_config;
@@ -194,8 +194,12 @@ pub struct ConfigView {
     pub autostart: bool,
     pub check_updates: bool,
     pub check_app_updates: bool,
-    pub flashscore_bypass: bool,
     pub game_filter: String,
+    /// YouTube-over-WebSocket mode: `disabled`, `ws-fake`, `ws-disorder` or
+    /// `ws-disorder2`.
+    pub youtube_ws: String,
+    /// False for the 1.x runtime, which has no Lua engine and no WS profile.
+    pub youtube_ws_supported: bool,
     pub runtime_version: String,
     pub runtime_path: String,
     pub theme: String,
@@ -270,8 +274,9 @@ fn preview_args(args: &[String]) -> String {
 pub fn get_state(state: State<'_, AppState>) -> AppResult<AppStatus> {
     let cfg = lock_config(&state);
     let game_filter = game_filter_of(&cfg);
+    let youtube_ws = cfg.youtube_ws_mode();
     let dir = config::runtime_dir();
-    let strategies = strategy::discover_strategies(&dir, game_filter);
+    let strategies = strategy::discover_strategies(&dir, game_filter, youtube_ws);
     let current = cfg.last_strategy.clone();
     drop(cfg);
 
@@ -316,8 +321,9 @@ pub fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
         autostart: cfg.autostart,
         check_updates: cfg.check_updates,
         check_app_updates: cfg.check_app_updates,
-        flashscore_bypass: cfg.flashscore_bypass,
         game_filter: cfg.game_filter.as_str().to_string(),
+        youtube_ws: cfg.youtube_ws_mode().as_str().to_string(),
+        youtube_ws_supported: crate::runtime::is_lua_engine(&config::runtime_dir()),
         runtime_version: cfg.runtime_version.clone(),
         runtime_path: config::runtime_dir().to_string_lossy().to_string(),
         theme: cfg.theme.clone(),
