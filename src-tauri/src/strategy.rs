@@ -93,14 +93,35 @@ fn engine_body(content: &str) -> Option<String> {
         let Some(end) = engine_end(line) else {
             continue;
         };
-        let mut body = line[end..].to_string();
-        // cmd line continuation: a trailing `^` continues on the next line.
-        while body.trim_end().ends_with('^') {
-            body = body.trim_end().trim_end_matches('^').trim_end().to_string();
-            body.push(' ');
-            match lines.next() {
-                Some(next) => body.push_str(next),
-                None => break,
+
+        // `service.bat` parses the launch line with `for /f`, which skips blank
+        // lines, and an official 2.0.0 `.bat` has one right after `start ... ^`.
+        // A blank line therefore must not end the command: only a line without a
+        // trailing caret does.
+        let mut body = String::new();
+        let mut piece = line[end..].to_string();
+        loop {
+            let trimmed_end = piece.trim_end();
+            let continued = trimmed_end.ends_with('^');
+            // Exactly one caret is the continuation marker; a `^^` pair is a
+            // literal caret and stays.
+            let text = trimmed_end.strip_suffix('^').unwrap_or(trimmed_end);
+            if !text.trim().is_empty() {
+                body.push_str(text);
+                body.push(' ');
+            }
+            if !continued {
+                break;
+            }
+            loop {
+                match lines.next() {
+                    Some(next) if next.trim().is_empty() => continue,
+                    Some(next) => {
+                        piece = next.to_string();
+                        break;
+                    }
+                    None => return Some(body),
+                }
             }
         }
         return Some(body);

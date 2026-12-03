@@ -24,6 +24,7 @@ set "BIN=%~dp0bin\"
 set "LISTS=%~dp0lists\"
 set "LUA=%~dp0lua\"
 start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=80,443,%GameFilterTCP% --wf-udp-out=443,%GameFilterUDP% %YoutubeWSOptions% ^
+
 --lua-init=@"%LUA%blobs.lua" ^
 --lua-init=@"%LUA%zapret-lib.lua" ^
 --template=i ^
@@ -156,6 +157,20 @@ echo menu
             !args.iter().any(|a| a.contains('"')),
             "quote left in arg: {args:?}"
         );
+        // A blank line after `start ... ^` must not cut the command: every profile
+        // and every Lua initialiser has to survive.
+        assert!(
+            args.iter().filter(|a| a.starts_with("--filter-")).count() >= 2,
+            "profiles lost: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .filter(|a| a.starts_with("--lua-init=@"))
+                .count()
+                >= 3,
+            "lua init lost: {args:?}"
+        );
+        assert!(args.len() > 20, "command truncated: {args:?}");
 
         // Disabled keeps the strategy free of the WS profile entirely.
         let plain = strategy::parse_strategy_args(
@@ -209,6 +224,21 @@ echo menu
             assert!(
                 !args.iter().any(|a| a.starts_with("--dpi-desync")),
                 "{}: legacy option leaked",
+                found.name
+            );
+            // Without those, the args look plausible to `--dry-run` but the service
+            // runs without a single profile (a blank line used to cut the command).
+            assert!(
+                args.iter().any(|a| a.starts_with("--filter-")),
+                "{}: no profile parsed: {args:?}",
+                found.name
+            );
+            assert!(
+                args.iter()
+                    .filter(|a| a.starts_with("--lua-init=@"))
+                    .count()
+                    >= 3,
+                "{}: lua initialisers lost: {args:?}",
                 found.name
             );
             crate::engine::Engine::verify_args(&engine.to_string_lossy(), args)

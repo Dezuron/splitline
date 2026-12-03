@@ -143,7 +143,7 @@ fn restart_after_update(
                 Ok(()) => Ok((
                     true,
                     Some(format!(
-                        "Стратегии «{previous}» больше нет в новой версии — включена \
+                        "Не удалось включить «{previous}» после обновления — включена \
                          «{DEFAULT_STRATEGY}»."
                     )),
                 )),
@@ -153,6 +153,35 @@ fn restart_after_update(
             }
         }
     }
+}
+
+/// Picks `general` when the strategy saved before the update no longer exists in
+/// the new runtime. Generated strategies live in `generated.json` and survive the
+/// swap, so they count as present.
+fn ensure_saved_strategy(runtime_dir: &std::path::Path, cfg: &mut AppConfig) -> Option<String> {
+    let saved = cfg.last_strategy.trim().to_string();
+    if saved.is_empty() {
+        return None;
+    }
+    let strategies =
+        strategy::discover_strategies(runtime_dir, cfg.game_filter, cfg.youtube_ws_mode());
+    let still_there = strategies
+        .iter()
+        .any(|found| found.name == saved || found.file_name == saved)
+        || generator::find_generated(&saved).is_some();
+    if still_there {
+        return None;
+    }
+    if !strategies
+        .iter()
+        .any(|found| found.name == DEFAULT_STRATEGY)
+    {
+        return None;
+    }
+    cfg.last_strategy = DEFAULT_STRATEGY.to_string();
+    Some(format!(
+        "Стратегии «{saved}» больше нет в новой версии — выбрана «{DEFAULT_STRATEGY}»."
+    ))
 }
 
 fn apply_update_blocking(
@@ -236,6 +265,13 @@ fn apply_update_blocking(
     if let Some(v) = runtime::installed_version(&runtime_dir) {
         cfg.runtime_version = v;
     }
+    // When the bypass is off it is not restarted, so the saved strategy still has
+    // to be checked here: the next "Enable" would otherwise fail with "strategy
+    // not found" after a release that renamed it.
+    let mut notice = None;
+    if !(was_running && !old_strategy.is_empty()) {
+        notice = ensure_saved_strategy(&runtime_dir, &mut cfg);
+    }
     config::save_config(&cfg).map_err(|e| e.to_string())?;
 
     // Mirror the app's YouTube WS choice into the new runtime, whose own menu
@@ -264,7 +300,7 @@ fn apply_update_blocking(
     }
     Ok(UpdateOutcome {
         restarted: false,
-        notice: None,
+        notice,
     })
 }
 
@@ -292,7 +328,55 @@ pub fn updates_commands() -> CommandSet {
 
 #[cfg(test)]
 mod tests {
-    use super::{restart_after_update, DEFAULT_STRATEGY};
+    use super::{ensure_saved_strategy, restart_after_update, DEFAULT_STRATEGY};
+    use crate::config::AppConfig;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("zapret-ui-update-{name}-{uniq}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        dir
+    }
+
+    fn general_bat() -> &'static str {
+        "@echo off\nstart \"zapret\" /min \"%BIN%winws.exe\" --filter-tcp=443\n"
+    }
+
+    #[test]
+    fn a_missing_saved_strategy_is_replaced_when_the_bypass_is_off() {
+        let dir = temp_dir("saved-missing");
+        fs::write(dir.join("general.bat"), general_bat()).unwrap();
+        let mut cfg = AppConfig {
+            last_strategy: "custom".into(),
+            ..AppConfig::default()
+        };
+
+        let notice = ensure_saved_strategy(&dir, &mut cfg).expect("notice");
+        assert_eq!(cfg.last_strategy, DEFAULT_STRATEGY);
+        assert!(notice.contains("custom"), "{notice}");
+        assert!(notice.contains(DEFAULT_STRATEGY), "{notice}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_saved_strategy_is_left_alone() {
+        let dir = temp_dir("saved-present");
+        fs::write(dir.join("general.bat"), general_bat()).unwrap();
+        let mut cfg = AppConfig {
+            last_strategy: "general".into(),
+            ..AppConfig::default()
+        };
+
+        assert!(ensure_saved_strategy(&dir, &mut cfg).is_none());
+        assert_eq!(cfg.last_strategy, "general");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_working_strategy_is_restarted_silently() {

@@ -20,6 +20,21 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// The `binPath=` fragment for `sc.exe create`. Two quoting layers are required:
+/// arguments are quoted the way `Command::args` quotes them (`--name=Domain Quic`
+/// stays one argument), then every quote in that value is escaped so
+/// `CommandLineToArgvW` hands `sc.exe` exactly the intended string. Without the
+/// second layer `sc` sees `--name=Domain` plus a stray `Quic`, refuses the line,
+/// and the service is never created.
+fn service_bin_path(exe: &str, args: &[String]) -> String {
+    let mut command = format!("\"{exe}\"");
+    for arg in args {
+        command.push(' ');
+        command.push_str(&quote_arg(arg));
+    }
+    format!("\"{}\"", command.replace('"', "\\\""))
+}
+
 /// Quotes one argument for the service `binPath` the way `CommandLineToArgvW`
 /// parses it: arguments with spaces or tabs are wrapped, backslashes before a
 /// quote are doubled, and a trailing backslash cannot escape the closing quote.
@@ -276,14 +291,7 @@ impl Engine {
             &["interface", "tcp", "set", "global", "timestamps=enabled"],
         );
 
-        // binPath value must be a single sc argument: outer quotes wrapping the
-        // inner-quoted exe path and the arguments. Arguments are quoted exactly the
-        // way `Command::args` quotes them for a direct spawn — otherwise a profile
-        // name like `--name=Domain Quic`, or a runtime path with a space, reaches
-        // the engine split in two parts. `verify_args` checks the same command line
-        // that the service will run only because of this.
-        let quoted: Vec<String> = args.iter().map(|arg| quote_arg(arg)).collect();
-        let bin_path = format!("\"\\\"{exe}\\\" {}\"", quoted.join(" "));
+        let bin_path = service_bin_path(exe, args);
 
         // `sc delete` is asynchronous: the service is only "marked for deletion"
         // until its last handle closes, so `sc create` can briefly fail with 1072.
@@ -480,6 +488,34 @@ impl Engine {
 mod tests {
     use super::*;
 
+    /// Parses a command line the way Windows hands it to a process, so the quoting
+    /// of `service_bin_path` is checked by the real parser, not by an assertion
+    /// that repeats its own rules.
+    fn parse_command_line(command: &str) -> Vec<String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+        let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut count = 0i32;
+        unsafe {
+            let argv = CommandLineToArgvW(wide.as_ptr(), &mut count);
+            assert!(!argv.is_null(), "CommandLineToArgvW failed");
+            let mut out = Vec::with_capacity(count.max(0) as usize);
+            for index in 0..count {
+                let ptr = *argv.add(index as usize);
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                out.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                    ptr, len,
+                )));
+            }
+            LocalFree(argv as *mut core::ffi::c_void);
+            out
+        }
+    }
+
     #[test]
     fn service_state_comes_from_the_scm() {
         // `EventLog` ships with Windows and is always running.
@@ -504,6 +540,53 @@ mod tests {
         // The test must not touch the real `zapret` service: stopping it would
         // disable the user's bypass.
         assert!(stop_service_named("zapret-ui-nonexistent-service").is_ok());
+    }
+
+    #[test]
+    fn service_command_line_survives_both_quoting_layers() {
+        let exe = r"C:\rt with space\bin\winws2.exe";
+        let args = vec![
+            "--filter-tcp=443".to_string(),
+            "--name=Domain Quic".to_string(),
+            r"--hostlist=C:\rt with space\lists\list-general.txt".to_string(),
+        ];
+        let fragment = service_bin_path(exe, &args);
+
+        // `sc.exe` receives `binPath= <fragment>`; emulate that exact command line
+        // (a leading program name matters: Windows parses argv[0] differently).
+        let argv = parse_command_line(&format!("sc.exe binPath= {fragment}"));
+        assert_eq!(argv.len(), 3, "sc must see one binPath value: {argv:?}");
+        assert_eq!(argv[1], "binPath=");
+
+        // The service then splits that value into the exe and the original args.
+        assert_eq!(
+            parse_command_line(&argv[2]),
+            vec![
+                exe.to_string(),
+                "--filter-tcp=443".to_string(),
+                "--name=Domain Quic".to_string(),
+                r"--hostlist=C:\rt with space\lists\list-general.txt".to_string(),
+            ]
+        );
+
+        // And `sc.exe` itself must accept the line. 1060 is "service does not
+        // exist": the parameters were parsed, nothing was created. Broken quoting
+        // returns 1639 (invalid parameters) instead.
+        let status = Command::new("sc.exe")
+            .arg("config")
+            .arg("zapret-ui-nonexistent-service")
+            .arg("binPath=")
+            .raw_arg(&fragment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run sc.exe");
+        assert_eq!(
+            status.code(),
+            Some(1060),
+            "sc.exe rejected the binPath quoting: {status}"
+        );
     }
 
     #[test]
