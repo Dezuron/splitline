@@ -1838,7 +1838,8 @@ fn finish_start(app: &AppHandle, cfg: &config::XrayConfig, pid: u32) {
     let _ = save_cfg(app, |cfg| cfg.session_running = true);
     // Browsers follow the same whitelist through the HTTP inbound.
     if cfg.system_proxy {
-        if let Err(error) = apply_system_proxy(cfg.http_port) {
+        let ports = own_ports(cfg);
+        if let Err(error) = apply_system_proxy(cfg.http_port, &ports) {
             push_log(app, format!("Системный прокси не применён: {error}"));
         }
     }
@@ -2044,7 +2045,8 @@ fn spawn_proxy_guard(app: AppHandle) {
                 failures = 0;
                 continue;
             }
-            if apply_system_proxy(cfg.http_port).is_ok() {
+            let ports = own_ports(&cfg);
+            if apply_system_proxy(cfg.http_port, &ports).is_ok() {
                 failures = 0;
                 if !restored {
                     restored = true;
@@ -2249,12 +2251,30 @@ fn proxy_points_at(port: u16) -> bool {
         && wininet_read_string("ProxyServer").is_some_and(|value| refers_to_port(&value, port))
 }
 
+/// Ports that belong to Splitline even before the current run marks them: the
+/// configured inbounds plus the historical defaults. A system proxy pointing at
+/// any of them is our leftover, not the user's setup.
+const DEFAULT_SOCKS_PORT: u16 = 17808;
+const DEFAULT_HTTP_PORT: u16 = 17809;
+
+fn own_ports(cfg: &config::XrayConfig) -> Vec<u16> {
+    let mut ports = vec![
+        cfg.http_port,
+        cfg.socks_port,
+        DEFAULT_HTTP_PORT,
+        DEFAULT_SOCKS_PORT,
+    ];
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 /// Snapshot of WinINET taken before we point it at our inbound.
 ///
 /// A proxy that already points at our inbound is a leftover of a previous run
 /// (a crash, a kill or a shutdown that skipped cleanup), not a user setting.
 /// Recording it would make every later restore put the dead port back, so such
-/// a leftover is remembered as "no proxy".
+/// a leftover is remembered as "no proxy". A PAC set by the user is still kept.
 fn capture_backup(
     enable: Option<u32>,
     server: Option<String>,
@@ -2265,7 +2285,7 @@ fn capture_backup(
         return SystemProxyBackup {
             proxy_enable: Some("0".into()),
             proxy_server: None,
-            auto_config: None,
+            auto_config,
         };
     }
     SystemProxyBackup {
@@ -2334,12 +2354,11 @@ fn write_backup(backup: &SystemProxyBackup) -> Result<(), String> {
 ///
 /// PAC is removed while we are in charge: when `AutoConfigURL` is set, Windows
 /// ignores `ProxyServer`, and the user would silently keep the old rules.
-pub fn apply_system_proxy(port: u16) -> Result<(), String> {
+pub fn apply_system_proxy(port: u16, own: &[u16]) -> Result<(), String> {
     if !backup_path().exists() {
         let enable = wininet_read_dword("ProxyEnable");
         let server = wininet_read_string("ProxyServer");
-        let own =
-            enable.is_some_and(|value| value != 0) && is_own_proxy(server.as_deref(), &[port]);
+        let own = enable.is_some_and(|value| value != 0) && is_own_proxy(server.as_deref(), own);
         let backup = capture_backup(enable, server, wininet_read_string("AutoConfigURL"), own);
         // Without a backup the original settings cannot be restored, so never
         // touch the registry until it is safely on disk.
@@ -2358,10 +2377,11 @@ pub fn apply_system_proxy(port: u16) -> Result<(), String> {
 /// A backup from an older run may be missing or unreadable; leaving WinINET on
 /// a dead loopback port takes every browser offline.
 fn clear_stale_system_proxy(ports: &[u16]) {
-    if !system_proxy_active() {
-        return;
-    }
-    if !is_own_proxy(wininet_read_string("ProxyServer").as_deref(), ports) {
+    if !system_proxy_active() || !is_own_proxy(wininet_read_string("ProxyServer").as_deref(), ports)
+    {
+        // The marker describes our proxy only; a disabled or foreign one means
+        // it outlived its purpose.
+        delete_marker();
         return;
     }
     match wininet_write_dword("ProxyEnable", 0) {
@@ -2379,8 +2399,7 @@ fn clear_stale_system_proxy(ports: &[u16]) {
 /// Puts the previous WinINET settings back. Safe to call when nothing was set.
 pub fn restore_system_proxy(app: &AppHandle) {
     let cfg = load_cfg(app);
-    // Only the HTTP inbound is ever written to WinINET.
-    let ports = [cfg.http_port];
+    let ports = own_ports(&cfg);
     let Ok(text) = fs::read_to_string(backup_path()) else {
         clear_stale_system_proxy(&ports);
         return;
@@ -2738,7 +2757,8 @@ pub fn set_system_proxy(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let cfg = load_cfg(app);
     if enabled {
         if status(app).state == XrayState::Running {
-            apply_system_proxy(cfg.http_port)?;
+            let ports = own_ports(&cfg);
+            apply_system_proxy(cfg.http_port, &ports)?;
         }
     } else {
         restore_system_proxy(app);
@@ -3060,7 +3080,11 @@ mod tests {
         );
         assert_eq!(backup.proxy_enable.as_deref(), Some("0"));
         assert!(backup.proxy_server.is_none());
-        assert!(backup.auto_config.is_none());
+        // The PAC was not ours, so it survives the leftover cleanup.
+        assert_eq!(
+            backup.auto_config.as_deref(),
+            Some("http://pac.local/proxy.pac")
+        );
     }
 
     #[test]
@@ -3099,6 +3123,29 @@ mod tests {
             auto_config: None,
         };
         let plan = restore_plan(&poisoned, &[27808, 27809], Some(17809));
+        assert_eq!(plan.enable, 0);
+        assert!(plan.server.is_none());
+    }
+
+    #[test]
+    fn default_ports_stay_ours_after_the_config_changed() {
+        let cfg = config::XrayConfig {
+            http_port: 27999,
+            socks_port: 27998,
+            ..config::XrayConfig::default()
+        };
+        let ports = own_ports(&cfg);
+        assert!(ports.contains(&27999));
+        assert!(ports.contains(&DEFAULT_HTTP_PORT));
+        assert!(ports.contains(&DEFAULT_SOCKS_PORT));
+        // Upgrading from a version without the marker must not resurrect the
+        // historical default port the user no longer uses.
+        let poisoned = SystemProxyBackup {
+            proxy_enable: Some("1".into()),
+            proxy_server: Some("127.0.0.1:17809".into()),
+            auto_config: None,
+        };
+        let plan = restore_plan(&poisoned, &ports, None);
         assert_eq!(plan.enable, 0);
         assert!(plan.server.is_none());
     }
