@@ -624,7 +624,7 @@ pub fn run() {
                 // A crash last session may have left WinINET pointing at our
                 // HTTP inbound while nothing listens there. Start from a clean
                 // state; the autostart block below re-applies it when needed.
-                crate::xray::restore_system_proxy();
+                crate::xray::restore_system_proxy(app.handle());
                 let enabled = {
                     let state = app.state::<AppState>();
                     let cfg = lock_config(&state);
