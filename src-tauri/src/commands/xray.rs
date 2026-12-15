@@ -255,6 +255,15 @@ pub async fn set_xray_system_proxy(app: tauri::AppHandle, enabled: bool) -> AppR
     Ok(())
 }
 
+/// Routes Telegram through the tunnel or leaves it direct.
+#[tauri::command]
+pub async fn set_xray_telegram(app: tauri::AppHandle, enabled: bool) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || xray::set_telegram_vpn(&app, enabled))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(())
+}
+
 /// VPN page: subscription, core, routing and system proxy.
 pub fn xray_commands() -> CommandSet {
     command_set![
@@ -285,5 +294,6 @@ pub fn xray_commands() -> CommandSet {
         import_xray_sites,
         export_xray_sites,
         set_xray_system_proxy,
+        set_xray_telegram,
     ]
 }

@@ -42,6 +42,7 @@ import {
   setXrayProxySites,
   setXraySubscription,
   setXraySystemProxy,
+  setXrayTelegram,
   status,
   discoverXraySites,
   exportXraySites,
@@ -333,10 +334,23 @@ async function toggleSystemProxy(enabled: boolean) {
 /** Browsers are covered only while the tunnel is up and the proxy is applied. */
 const sitesEnabled = computed(() => running.value && !!config.value?.xray.system_proxy);
 
-/** The tunnel is shared: it carries Telegram and, when enabled, the browsers. */
-async function setTunnel(enabled: boolean) {
-  if (enabled === running.value) return;
-  await toggleXray();
+/** Telegram is carried by the tunnel only when both are on. */
+const telegramEnabled = computed(() => running.value && !!config.value?.xray.telegram_vpn);
+
+/** The tunnel is shared: Telegram can be off while the browsers keep using it. */
+async function setTelegram(enabled: boolean) {
+  if (enabled === telegramEnabled.value) return;
+  if (!enabled && running.value && !sitesEnabled.value) {
+    await toggleXray();
+  }
+  try {
+    await setXrayTelegram(enabled);
+  } catch {
+    return;
+  }
+  if (enabled && !running.value) {
+    await toggleXray();
+  }
 }
 
 /** Turning sites on also raises the tunnel, so the switch is never dead. */
@@ -347,6 +361,9 @@ async function setSites(enabled: boolean) {
     if (!running.value) return;
   }
   await toggleSystemProxy(enabled);
+  if (!enabled && !config.value?.xray.telegram_vpn) {
+    await toggleXray();
+  }
 }
 
 /** Installs a downloaded `Xray-windows-64.zip`: the way out when GitHub is blocked. */
@@ -403,9 +420,9 @@ function pingLabel(ms: number | null): string {
           <Toggle
             label="VPN для Telegram"
             hint="Туннель для Telegram: один раз подтвердите прокси в приложении Telegram"
-            :checked="running"
+            :checked="telegramEnabled"
             :disabled="xrayBusy || transitioning || !canConnect"
-            @change="setTunnel"
+            @change="setTelegram"
           />
           <Toggle
             label="VPN для сайтов"
@@ -536,7 +553,7 @@ function pingLabel(ms: number | null): string {
           <span>{{ xrayError }}</span>
         </div>
 
-        <div v-if="running && !telegramConnected" class="vpn-telegram-prompt">
+        <div v-if="telegramEnabled && !telegramConnected" class="vpn-telegram-prompt">
           <div class="vpn-hint-icon"><Send :size="18" /></div>
           <div v-if="telegramOnProxy" class="vpn-hint-text">
             <strong>Telegram сидит на MTProto-прокси, а не на VPN</strong>
@@ -623,7 +640,7 @@ function pingLabel(ms: number | null): string {
       <Button size="sm" :disabled="xrayBusy" @click="toggleSystemProxy(true)">Включить</Button>
     </Card>
 
-    <Card v-if="running && telegramConnected" class="vpn-card vpn-ok-card">
+    <Card v-if="telegramEnabled && telegramConnected" class="vpn-card vpn-ok-card">
       <div class="vpn-hint-icon"><Send :size="18" /></div>
       <div class="vpn-hint-text">
         <strong>Telegram работает через VPN</strong>

@@ -62,6 +62,7 @@ const configFixture: ConfigView = {
     autostart: false,
     proxy_sites: [],
     system_proxy: false,
+    telegram_vpn: true,
     installed_version: "",
     bases_updated_at: 0,
     auto_switch: false,
