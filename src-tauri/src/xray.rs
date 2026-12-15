@@ -1357,7 +1357,12 @@ fn proxy_target(cfg: &Value) -> (String, String) {
 /// Replaces the provider's policy (which tunnels a long list of social networks
 /// and keeps RU domains direct) with an explicit one: only `proxy_sites` and
 /// Telegram leave through the tunnel, everything else is direct.
-pub fn build_rules(proxy_sites: &[String], target: (&str, &str), direct: &str) -> Value {
+pub fn build_rules(
+    proxy_sites: &[String],
+    telegram_vpn: bool,
+    target: (&str, &str),
+    direct: &str,
+) -> Value {
     let list = |items: &[&str]| Value::Array(items.iter().map(|item| Value::from(*item)).collect());
     let with_route = |extra: Value| {
         let mut rule = extra;
@@ -1367,8 +1372,10 @@ pub fn build_rules(proxy_sites: &[String], target: (&str, &str), direct: &str) -
     let mut rules = vec![
         json!({ "ip": list(DIRECT_CIDRS), "outboundTag": direct }),
         json!({ "ip": ["77.88.8.8"], "outboundTag": direct }),
-        with_route(json!({ "ip": list(TELEGRAM_CIDRS) })),
     ];
+    if telegram_vpn {
+        rules.push(with_route(json!({ "ip": list(TELEGRAM_CIDRS) })));
+    }
     let domains: Vec<Value> = proxy_sites
         .iter()
         .filter_map(|site| normalize_site(site))
@@ -1527,7 +1534,12 @@ fn write_config(app: &AppHandle, index: usize) -> Result<PathBuf, String> {
     }
     if let Some(routing) = value.get_mut("routing").and_then(Value::as_object_mut) {
         routing.remove("script");
-        let mut rules = build_rules(&ports.proxy_sites, (&kind, &tag), &direct);
+        let mut rules = build_rules(
+            &ports.proxy_sites,
+            ports.telegram_vpn,
+            (&kind, &tag),
+            &direct,
+        );
         if let Some(list) = rules.as_array_mut() {
             // The Stats API handler must never fall through to the whitelist.
             list.insert(
@@ -2509,6 +2521,14 @@ pub fn set_proxy_sites(app: &AppHandle, sites: Vec<String>) -> Result<Vec<String
     Ok(saved)
 }
 
+/// Routes Telegram through the tunnel or leaves it direct.
+///
+/// A running tunnel is restarted so the routing table follows the switch;
+/// Telegram keeps using its local SOCKS proxy either way.
+pub fn set_telegram_vpn(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    update_settings(app, move |cfg| cfg.telegram_vpn = enabled)
+}
+
 /// Hosts that never belong to the site itself: counters, analytics, fonts and
 /// plain social links that a page happens to reference.
 const NOISE_HOSTS: &[&str] = &[
@@ -2898,6 +2918,7 @@ mod tests {
     fn whitelist_routing_keeps_telegram_and_sends_the_rest_direct() {
         let rules = build_rules(
             &["example.com".into()],
+            true,
             ("balancerTag", "auto-sni"),
             "direct",
         );
@@ -2921,6 +2942,32 @@ mod tests {
                 .map(|domains| domains.iter().any(|d| d == "domain:example.com"))
                 .unwrap_or(false)),
             "the whitelisted site must be routed through the tunnel"
+        );
+    }
+
+    #[test]
+    fn telegram_can_stay_direct_while_sites_use_the_tunnel() {
+        let rules = build_rules(
+            &["example.com".into()],
+            false,
+            ("balancerTag", "auto-sni"),
+            "direct",
+        );
+        let list = rules.as_array().expect("rules");
+        assert!(
+            !list.iter().any(|rule| rule["ip"]
+                .as_array()
+                .map(|ips| ips.iter().any(|ip| ip == "149.154.160.0/20"))
+                .unwrap_or(false)),
+            "telegram ranges must stay direct when Telegram VPN is off"
+        );
+        assert!(
+            list.iter().any(|rule| rule["domain"]
+                .as_array()
+                .map(|domains| domains.iter().any(|d| d == "domain:example.com"))
+                .unwrap_or(false)
+                && rule["balancerTag"] == "auto-sni"),
+            "whitelisted sites still go through the tunnel"
         );
     }
 
@@ -3017,7 +3064,7 @@ mod tests {
 
     #[test]
     fn empty_whitelist_has_no_domain_rule() {
-        let rules = build_rules(&[], ("balancerTag", "auto-sni"), "direct");
+        let rules = build_rules(&[], true, ("balancerTag", "auto-sni"), "direct");
         let list = rules.as_array().expect("rules");
         assert!(!list.iter().any(|rule| rule.get("domain").is_some()));
         assert_eq!(list.last().expect("default")["outboundTag"], "direct");

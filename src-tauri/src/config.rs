@@ -235,6 +235,10 @@ pub struct XrayConfig {
     /// Point the Windows system proxy at the local HTTP inbound, so browsers
     /// follow the very same rules.
     pub system_proxy: bool,
+    /// Route Telegram ranges through the tunnel. Kept separate from the tunnel
+    /// itself: sites can use it while Telegram stays direct.
+    #[serde(default = "default_telegram_vpn")]
+    pub telegram_vpn: bool,
     pub installed_version: String,
     /// Unix time of the last successful domain-list update (`geosite.dat`).
     pub bases_updated_at: u64,
@@ -255,6 +259,10 @@ pub struct XrayConfig {
     pub subscription_page: String,
 }
 
+fn default_telegram_vpn() -> bool {
+    true
+}
+
 impl Default for XrayConfig {
     fn default() -> Self {
         Self {
@@ -268,6 +276,7 @@ impl Default for XrayConfig {
             session_running: false,
             proxy_sites: Vec::new(),
             system_proxy: false,
+            telegram_vpn: true,
             installed_version: String::new(),
             bases_updated_at: 0,
             auto_switch: false,

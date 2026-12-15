@@ -221,6 +221,8 @@ export interface XrayConfigView {
   proxy_sites: string[];
   /** Windows system proxy points at the local HTTP inbound. */
   system_proxy: boolean;
+  /** Telegram ranges go through the tunnel (independent of the tunnel itself). */
+  telegram_vpn: boolean;
   installed_version: string;
   /** Unix time of the last domain-list update, 0 when never updated. */
   bases_updated_at: number;

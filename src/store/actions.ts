@@ -1662,6 +1662,11 @@ export async function setXraySystemProxy(enabled: boolean) {
   return setXraySetting<void>("set_xray_system_proxy", { enabled });
 }
 
+/** Routes Telegram through the tunnel or leaves it direct. */
+export async function setXrayTelegram(enabled: boolean) {
+  return setXraySetting<void>("set_xray_telegram", { enabled });
+}
+
 /** Persisted toggle: switch to the fastest live location when the tunnel fails. */
 export async function setXrayAutoSwitch(enabled: boolean) {
   return setXraySetting<void>("set_xray_auto_switch", { enabled });
