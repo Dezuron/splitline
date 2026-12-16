@@ -183,6 +183,7 @@ pub struct XrayConfigView {
     pub autostart: bool,
     pub proxy_sites: Vec<String>,
     pub system_proxy: bool,
+    pub telegram_vpn: bool,
     pub installed_version: String,
     /// Unix time of the last domain-list update, 0 when never updated.
     pub bases_updated_at: u64,
@@ -364,6 +365,7 @@ pub fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
                 .filter_map(|site| crate::xray::normalize_site(site))
                 .collect(),
             system_proxy: cfg.xray.system_proxy,
+            telegram_vpn: cfg.xray.telegram_vpn,
             installed_version: cfg.xray.installed_version.clone(),
             bases_updated_at: cfg.xray.bases_updated_at,
             auto_switch: cfg.xray.auto_switch,
@@ -504,6 +506,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn config_view_exposes_telegram_vpn() {
+        let view = super::XrayConfigView {
+            subscription_url: String::new(),
+            selected: 0,
+            socks_port: 17808,
+            http_port: 17809,
+            autostart: false,
+            proxy_sites: Vec::new(),
+            system_proxy: false,
+            telegram_vpn: true,
+            installed_version: String::new(),
+            bases_updated_at: 0,
+            auto_switch: false,
+        };
+        let json = serde_json::to_value(view).expect("serialize");
+        assert_eq!(json["telegram_vpn"], true);
     }
 
     #[test]
